@@ -9,6 +9,12 @@
 </p>
 
 <p align="center">
+  <a href="docs/features.md"><strong>Explore features</strong></a> ·
+  <a href="#install">Install</a> ·
+  <a href="#build-from-source">Build from source</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/TraceFlareDev/traceflare/actions/workflows/ci.yml"><img src="https://github.com/TraceFlareDev/traceflare/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
 </p>
@@ -27,6 +33,9 @@ saved sessions, and, on Windows, signing and installers. Daily use happens on ma
 and tested in CI.
 
 ## What it does
+
+[Read the feature guide](docs/features.md) to choose a connection, investigate a slow
+frame or compare Android release builds with CSV recordings.
 
 - **Logs** and **Network**: search and filter a million log lines or a hundred thousand requests
   while the app keeps running, with details for every record and body.

@@ -16,8 +16,8 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::{
-    App, ClipboardItem, Context, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Window, div, relative,
+    App, ClipboardItem, Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, TestSupportExt as _, Window, div, relative,
 };
 use std::sync::Arc;
 use traceflare_store::Snapshot;
@@ -120,6 +120,9 @@ impl NetTable {
     }
 }
 
+/// The last column of the HTTP tab.
+const WATERFALL_COL: usize = 6;
+
 fn dash() -> String {
     "\u{2013}".to_string()
 }
@@ -159,6 +162,22 @@ impl TableDelegate for NetTable {
                 .width(table::COL_SIZE)
                 .text_right(),
             _ => Column::new("waterfall", "Waterfall").width(layout::WATERFALL_WIDTH),
+        }
+    }
+
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let head = div().w_full().child(self.column(col_ix, cx).name);
+        if self.tab != NetTab::WebSockets && col_ix == WATERFALL_COL {
+            head.id("net-waterfall-head")
+                .test_support()
+                .into_any_element()
+        } else {
+            head.into_any_element()
         }
     }
 
@@ -217,9 +236,11 @@ impl TableDelegate for NetTable {
                 .font_features(font::tabular_figures())
                 .child(self.text(row_ix, col_ix).unwrap_or_default())
                 .into_any_element(),
-            6 => {
+            WATERFALL_COL => {
                 let (x, w) = waterfall(&r, self.span, self.now);
                 div()
+                    .id(("net-waterfall", row_ix))
+                    .test_support()
                     .relative()
                     .w_full()
                     .h(space::S8)

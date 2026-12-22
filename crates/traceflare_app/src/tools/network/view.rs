@@ -2038,4 +2038,54 @@ mod tests {
             assert_eq!(delta(part), 0, "{} rebuilt while scrolling", part.name());
         }
     }
+
+    #[gpui_kit::test]
+    fn the_table_scrolls_sideways_to_the_waterfall_column(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, point, px, size};
+        let snap = snapshot(|w, run| feed(w, run, 0, 20));
+        let (shell, cx) = open_shell_snapshot(cx, snap);
+        for (window, pane) in [
+            (traceflare_ui::tokens::layout::WINDOW_MIN, false),
+            (size(px(1280.), px(800.)), true),
+        ] {
+            cx.simulate_resize(window);
+            press(cx, "cmd-4", "ctrl-4");
+            frame(cx);
+            let view = shell.read_with(cx, |s, _| s.network_view().clone());
+            if pane {
+                click_row(cx, 0);
+                cx.simulate_keystrokes("enter");
+                cx.run_until_parked();
+                frame(cx);
+            }
+            assert_eq!(view.read_with(cx, |v, _| v.details_open()), pane);
+            let handle = view.read_with(cx, |v, cx| {
+                v.table.read(cx).horizontal_scroll_handle.clone()
+            });
+            let max = handle.max_offset().x;
+            assert!(max > px(0.), "nothing to scroll at {window:?}");
+            let list = cx.update(|window, _| window.find("net-list").bounds());
+            cx.simulate_event(ScrollEvent {
+                position: list.center(),
+                delta: ScrollDelta::Pixels(point(px(-5_000.), px(0.))),
+                modifiers: Modifiers::none(),
+                ..Default::default()
+            });
+            frame(cx);
+            assert_eq!(handle.offset().x, -max, "the wheel stops at the end");
+            let (head, cell) = cx.update(|window, _| {
+                let row = (0..20usize)
+                    .find(|&i| window.try_find(("net-waterfall", i)).is_some())
+                    .expect("a row on screen");
+                (
+                    window.find("net-waterfall-head").bounds(),
+                    window.find(("net-waterfall", row)).bounds(),
+                )
+            });
+            assert_eq!(head.left(), cell.left(), "header and rows move together");
+            for b in [head, cell] {
+                assert!(b.left() >= list.left() && b.right() <= list.right());
+            }
+        }
+    }
 }

@@ -6,7 +6,7 @@ jobs:
   notarize:
     if: github.ref == 'refs/heads/master'
     environment: release
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     timeout-minutes: 90
     env:
       VERSION: '0.2.0'

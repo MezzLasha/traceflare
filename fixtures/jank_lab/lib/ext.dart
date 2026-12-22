@@ -54,6 +54,20 @@ void registerJankLabExtension() {
   );
 }
 
+/// Keeps frame times from going backwards. The engine stamps a frame with its
+/// target time, which is ahead of now, while [pumpFrames] stamps with now. An
+/// animation that starts on the later stamp would then see negative elapsed
+/// time, which fails an assert in debug mode and stops it for good.
+class JankLabBinding extends WidgetsFlutterBinding {
+  @override
+  void handleBeginFrame(Duration? rawTimeStamp) {
+    final last = currentSystemFrameTimeStamp;
+    super.handleBeginFrame(
+      rawTimeStamp != null && rawTimeStamp < last ? last : rawTimeStamp,
+    );
+  }
+}
+
 /// Drives 30 frames, 16 ms apart, without awaiting them. A window that is
 /// asleep or covered draws none, so a heap snapshot taken for a fixture would
 /// miss the screens' builds and disposals. A frame runs only while the

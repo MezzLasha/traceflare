@@ -10,6 +10,7 @@ import 'scenarios/network.dart';
 import 'scenarios/rebuilds.dart';
 
 void main() {
+  JankLabBinding();
   registerJankLabExtension();
   const key = String.fromEnvironment('SCENARIO');
   runApp(JankLabApp(initialRoute: scenarioRoutes[key] ?? '/'));

@@ -831,6 +831,71 @@ mod tests {
         }
     }
 
+    per_tool! {
+        fn covered_stops_enter_the_overlay_at_the_correct_end(case, cx) {
+            let (shell, cx) = case.open(cx, case.narrow());
+            let mut failures = Vec::new();
+            let covered_handles = case.covered_handles(&shell, cx);
+            for (stop, handle) in covered_handles.iter().enumerate() {
+                for (key, expected) in [
+                    ("tab", case.controls()[0]),
+                    ("shift-tab", case.close()),
+                ] {
+                    cx.update(|window, cx| window.focus(handle, cx));
+                    frame(cx);
+                    cx.simulate_keystrokes(key);
+                    let actual = case.focused_control(cx);
+                    if actual != Some(expected) {
+                        let covered = cx.update(|window, _| {
+                            covered_handles.iter().position(|h| h.is_focused(window))
+                        });
+                        failures.push((stop, key, expected, actual, covered));
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "{case:?}: (start, key, expected, actual, covered): {failures:?}");
+        }
+    }
+
+    per_tool! {
+        fn escape_works_immediately_after_resizing_with_close_focused(case, cx) {
+            let (shell, cx) = case.show(cx, 1280.);
+            let mut failures = Vec::new();
+            for (from, to) in [(case.narrow(), 1280.), (1280., case.narrow())] {
+                resize(cx, from);
+                case.open_details(&shell, cx);
+                case.focus_list(&shell, cx);
+                assert!(case.tab_to(case.close(), 12, cx), "{case:?} at {from}");
+                resize(cx, to);
+                let live = Case::focus_is_live(&shell, cx);
+                cx.simulate_keystrokes("escape");
+                frame(cx);
+                let open = exists(cx, case.pane());
+                if !live || open {
+                    failures.push((from, to, live, open));
+                }
+                if open {
+                    click(cx, case.close());
+                }
+            }
+            assert!(failures.is_empty(), "{case:?}: (from, to, live, open after Esc): {failures:?}");
+        }
+    }
+
+    per_tool! {
+        fn tab_leaves_the_side_by_side_pane_after_an_overlay(case, cx) {
+            let (shell, cx) = case.open(cx, case.narrow());
+            case.focus_list(&shell, cx);
+            assert!(case.tab_to(case.close(), 12, cx));
+            resize(cx, 1280.);
+            assert!(!exists(cx, case.overlay()));
+            case.focus_list(&shell, cx);
+            assert!(case.tab_to(case.close(), 12, cx));
+            cx.simulate_keystrokes("tab");
+            assert_eq!(case.focused_control(cx), None, "{case:?}: Tab still traps focus");
+        }
+    }
+
     /// The point over frame `seq`'s bar in the frame chart, for a pointer that has to hover and
     /// click it.
     fn bar_at(cx: &mut VisualTestContext, seq: usize) -> gpui_kit::Point<Pixels> {

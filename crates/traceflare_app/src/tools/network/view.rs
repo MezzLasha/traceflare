@@ -120,7 +120,7 @@ pub struct NetworkView {
     /// The details pane and what it caches.
     pub(super) details: DetailsState,
     /// The list beside the details pane, or the pane over the list.
-    split: DetailsSplit,
+    pub(super) split: DetailsSplit,
     /// A selection from the location, waiting for the filter result it depends on.
     pending: Option<EntryId>,
     applied: Option<Key>,

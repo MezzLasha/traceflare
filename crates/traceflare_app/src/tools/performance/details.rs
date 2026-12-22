@@ -9,7 +9,6 @@ use super::view::PerformanceView;
 use crate::nav::{Location, Page, Selection, Tool};
 use crate::tools::network::model::{format_duration_ns, format_time, status_text};
 use crate::tools::{OpenLocation, ReplaceLocation};
-use gpui_kit::component::button::Button;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Div, Hsla, InteractiveElement, IntoElement,
@@ -563,7 +562,8 @@ impl PerformanceView {
                 status_colour,
             ))
             .child(
-                Button::new("details-close")
+                self.split
+                    .header_button("details-close", cx)
                     .label("Close")
                     .compact()
                     .on_click(cx.listener(|this, _, window, cx| {

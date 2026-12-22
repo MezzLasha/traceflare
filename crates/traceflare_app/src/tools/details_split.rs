@@ -8,13 +8,15 @@
 use gpui_kit::Animation;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::base::animation::cubic_bezier;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::{
-    AnimationExt as _, AnyElement, AppContext as _, Context, Entity, FocusHandle,
+    AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Styled as _,
     TestSupportExt as _, Window, canvas, div,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use traceflare_ui::tokens::{layout, motion};
 
@@ -75,6 +77,7 @@ pub(crate) struct DetailsSplit {
     // registration cannot follow the pane into the split.
     pane_focus: RefCell<Option<(Layout, FocusHandle)>>,
     overlay_end: FocusHandle,
+    header_buttons: RefCell<HashMap<&'static str, FocusHandle>>,
 }
 
 impl DetailsSplit {
@@ -86,7 +89,14 @@ impl DetailsSplit {
             inset: Rc::new(Cell::new(None)),
             pane_focus: RefCell::new(None),
             overlay_end: cx.focus_handle().tab_index(isize::MAX).tab_stop(false),
+            header_buttons: RefCell::default(),
         }
+    }
+
+    pub(crate) fn header_button(&self, id: &'static str, cx: &App) -> Button {
+        let mut handles = self.header_buttons.borrow_mut();
+        let focus = handles.entry(id).or_insert_with(|| cx.focus_handle());
+        Button::new(id).track_focus(focus)
     }
 
     /// The layout this frame uses. A caller asks before it builds a placeholder pane.
@@ -95,7 +105,8 @@ impl DetailsSplit {
     }
 
     /// `list` alone, beside `pane`, or under `pane`, by [`Self::layout`]. If the pane holds focus,
-    /// a layout switch moves it to the new pane container and closing moves it to `list_focus`.
+    /// a layout switch keeps it on the same header button or moves it to the new pane container.
+    /// Closing moves it to `list_focus`.
     pub fn render<V: 'static>(
         &self,
         list: AnyElement,
@@ -120,7 +131,13 @@ impl DetailsSplit {
                 };
                 (layout, handle)
             });
-            if had_pane_focus {
+            let keeps_header_focus = next_layout.is_some()
+                && self
+                    .header_buttons
+                    .borrow()
+                    .values()
+                    .any(|handle| handle.is_focused(window));
+            if had_pane_focus && !keeps_header_focus {
                 let target = pane_focus.as_ref().map_or(list_focus, |(_, handle)| handle);
                 window.focus(target, cx);
             }
@@ -919,19 +936,21 @@ mod tests {
                 case.focus_list(&shell, cx);
                 assert!(case.tab_to(case.close(), 12, cx), "{case:?} at {from}");
                 cx.simulate_resize(size(px(to), px(800.)));
-                cx.update(|window, cx| window.render_frame(cx));
-                let live = Case::focus_is_live(&shell, cx);
+                let close_focused = cx.update(|window, cx| {
+                    window.render_frame(cx);
+                    window.find(case.close()).focused() == Some(true)
+                });
                 cx.simulate_keystrokes("escape");
                 frame(cx);
                 let open = exists(cx, case.pane());
-                if !live || open {
-                    failures.push((from, to, live, open));
+                if !close_focused || open {
+                    failures.push((from, to, close_focused, open));
                 }
                 if open {
                     click(cx, case.close());
                 }
             }
-            assert!(failures.is_empty(), "{case:?}: (from, to, live, open after Esc): {failures:?}");
+            assert!(failures.is_empty(), "{case:?}: (from, to, Close focused, open after Esc): {failures:?}");
         }
     }
 
@@ -951,7 +970,7 @@ mod tests {
 
     per_tool! {
         fn resizing_an_open_pane_preserves_search_and_palette_focus(case, cx) {
-            let (_shell, cx) = case.open(cx, 1280.);
+            let (shell, cx) = case.open(cx, 1280.);
             let focused = |cx: &mut VisualTestContext| {
                 cx.update(|window, cx| window.focused(cx).expect("a focused element"))
             };
@@ -965,14 +984,21 @@ mod tests {
             assert_eq!(focused(cx), search);
             assert!(exists(cx, case.overlay()));
 
+            case.focus_list(&shell, cx);
+            assert!(case.tab_to(case.close(), 12, cx));
+            let close = focused(cx);
             press(cx, "cmd-k", "ctrl-k");
             frame(cx);
             let palette = focused(cx);
-            assert_ne!(palette, search);
+            assert_ne!(palette, close);
             resize(cx, 1280.);
             assert_eq!(focused(cx), palette);
             assert!(exists(cx, case.pane()));
             assert!(!exists(cx, case.overlay()));
+            cx.simulate_keystrokes("escape");
+            frame(cx);
+            assert_eq!(focused(cx), close, "palette returns focus to Close");
+            assert_eq!(case.focused_control(cx), Some(case.close()));
         }
     }
 

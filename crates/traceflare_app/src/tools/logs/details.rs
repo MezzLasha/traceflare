@@ -6,7 +6,6 @@ use super::view::{LogsView, format_time, level_color};
 use crate::nav::{Location, Page, Selection, Tool};
 use crate::tools::OpenLocation;
 use crate::tools::related::{Kind, RelatedState, RelatedView, link, status_label};
-use gpui_kit::component::button::Button;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
@@ -320,19 +319,22 @@ impl LogsView {
                     .gap(space::S8)
                     .child(div().flex_1().font_weight(font::SEMIBOLD).child("Details"))
                     .child(
-                        Button::new("logs-copy-text")
+                        self.split
+                            .header_button("logs-copy-text", cx)
                             .label("Copy")
                             .compact()
                             .on_click(cx.listener(move |this, _, _, cx| this.copy_text(seq, cx))),
                     )
                     .child(
-                        Button::new("logs-copy-json")
+                        self.split
+                            .header_button("logs-copy-json", cx)
                             .label("Copy as JSON")
                             .compact()
                             .on_click(cx.listener(move |this, _, _, cx| this.copy_json(seq, cx))),
                     )
                     .child(
-                        Button::new("logs-details-close")
+                        self.split
+                            .header_button("logs-details-close", cx)
                             .label("Close")
                             .compact()
                             .on_click(cx.listener(|this, _, window, cx| {

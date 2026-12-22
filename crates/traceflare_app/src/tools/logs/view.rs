@@ -228,7 +228,7 @@ pub struct LogsView {
     pub(super) details_open: bool,
     pub(super) details: super::details::DetailsState,
     /// The list beside the details pane, or the pane over the list.
-    split: DetailsSplit,
+    pub(super) split: DetailsSplit,
     _search_sub: Subscription,
     _session: Subscription,
 }

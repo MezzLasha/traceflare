@@ -13,7 +13,6 @@ use crate::tools::OpenLocation;
 use crate::tools::related::{Kind, RelatedState, link};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Size;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
@@ -699,7 +698,8 @@ impl NetworkView {
                     .items_center()
                     .gap(space::S8)
                     .child(
-                        Button::new("net-copy-url")
+                        self.split
+                            .header_button("net-copy-url", cx)
                             .label("Copy URL")
                             .compact()
                             .on_click(cx.listener(move |_, _, _, cx| {
@@ -707,7 +707,8 @@ impl NetworkView {
                             })),
                     )
                     .child(
-                        Button::new("net-copy-headers")
+                        self.split
+                            .header_button("net-copy-headers", cx)
                             .label("Copy headers")
                             .compact()
                             .on_click(cx.listener(move |_, _, _, cx| {
@@ -718,7 +719,8 @@ impl NetworkView {
                     )
                     .child(div().flex_1())
                     .child(
-                        Button::new("net-details-close")
+                        self.split
+                            .header_button("net-details-close", cx)
                             .label("Close")
                             .compact()
                             .on_click(cx.listener(|this, _, window, cx| {

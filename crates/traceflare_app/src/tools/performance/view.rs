@@ -76,7 +76,7 @@ pub struct PerformanceView {
     /// changes, not whenever the page is notified.
     pub(super) pane: Entity<Facet<PerformanceView>>,
     /// The frames list beside the details pane, or the pane over the list.
-    split: DetailsSplit,
+    pub(super) split: DetailsSplit,
     chart: Entity<FrameChart>,
     pub(super) list: Entity<FramesList>,
     /// The CPU tab.

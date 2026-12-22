@@ -269,7 +269,8 @@ div()
   The header-row controls are `gpui_kit` `Button`s, as in `logs/toolbar.rs`: a tab stop, the library's focus ring on
   keyboard focus only, Enter and Space. From the covered body, Tab enters at the first control and Shift+Tab at the last.
   Inside the overlay, gpui-base cycles focus within the pane. The trap handle belongs to the open overlay and expires
-  when the pane closes or switches to side by side. Both resize directions keep pane focus on a live target.
+  when the pane closes or switches to side by side. Header buttons keep their focus handles across both layouts, so
+  the same button keeps focus after a resize and the palette can return focus to it.
 - **Esc (R8).** Unchanged. Network's `capture_action` on `net-list` closes the details first (`network/view.rs:763-768`).
   Logs closes through the shell's `ClearSelection` handler (`shell/mod.rs:625`, `close_logs_details`). Performance's first
   Esc clears the frame selection, which closes the pane.

@@ -9,6 +9,12 @@
 </p>
 
 <p align="center">
+  <a href="docs/features.md"><strong>Explore features</strong></a> ·
+  <a href="#install">Install</a> ·
+  <a href="#build-from-source">Build from source</a>
+</p>
+
+<p align="center">
   <a href="https://github.com/TraceFlareDev/traceflare/actions/workflows/ci.yml"><img src="https://github.com/TraceFlareDev/traceflare/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="License: Apache-2.0"></a>
 </p>
@@ -27,6 +33,9 @@ saved sessions, and, on Windows, signing and installers. Daily use happens on ma
 and tested in CI.
 
 ## What it does
+
+[Read the feature guide](docs/features.md) to choose a connection, investigate a slow
+frame or compare Android release builds with CSV recordings.
 
 - **Logs** and **Network**: search and filter a million log lines or a hundred thousand requests
   while the app keeps running, with details for every record and body.
@@ -55,8 +64,8 @@ and tested in CI.
 ## Install
 
 Find downloads on the [Releases page](https://github.com/TraceFlareDev/traceflare/releases).
-The v0.1.0 prerelease predates the rename and still uses the IsolateScope name.
-Build from source for the current TraceFlare features, including Android Device Monitor.
+Android Device Monitor and Logcat need v0.2.0 or newer. The older v0.1.0 prerelease
+still uses the previous name, IsolateScope.
 On first launch, TraceFlare copies settings from an earlier installation if present.
 The original settings remain in place.
 Each release lists these files, plus `SHA256SUMS` to check them:

@@ -7277,7 +7277,7 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "traceflare_analysis"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "rayon",
@@ -7287,7 +7287,7 @@ dependencies = [
 
 [[package]]
 name = "traceflare_app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -7308,7 +7308,7 @@ dependencies = [
 
 [[package]]
 name = "traceflare_capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "criterion",
@@ -7326,7 +7326,7 @@ dependencies = [
 
 [[package]]
 name = "traceflare_store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "log",
@@ -7337,7 +7337,7 @@ dependencies = [
 
 [[package]]
 name = "traceflare_ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -7351,7 +7351,7 @@ dependencies = [
 
 [[package]]
 name = "traceflare_vm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",

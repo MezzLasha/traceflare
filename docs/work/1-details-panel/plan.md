@@ -110,6 +110,7 @@ Close id, list focus handle), plus the pinning assertions in `tokens.rs`:
   tests assert where the focus is afterwards.
 - Loop 2 flags (R11): press Tab and Shift+Tab from every covered stop in each tool. Focus Close and resize in
   each direction, then press Esc immediately. After an overlay becomes a side-by-side pane, verify that Tab can leave it.
+  Resize with the palette open and verify that dismissing it returns focus to the same pane button.
 - `the_overlay_fades_in_unless_motion_is_reduced` (R12): the **reduced-motion check** the spec left to the plan. The
   gpui-kit test module does not inspect pixels, so a test-only thread-local records the animator's last progress value
   (precedent: `CELLS` in `network/table.rs`). With `cx.set_reduce_motion(true)` the first frame records 1.0. Without

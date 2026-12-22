@@ -6,7 +6,8 @@ narrow-window overlay (issue 4) land first and touch the same files. Every requi
 
 Paths are under `crates/traceflare_app/src/` unless they say otherwise. "Pinned source" means the crates in
 `Cargo.lock`: `gpui-pre` 0.3.12, `gpui-base`, `gpui-component` and `gpui-kit` 0.10.0. Each claim is marked **source**
-(a cited line) or **inferred**. Nothing was built or run for this stage.
+(a cited line) or **inferred**. Nothing was built or run for stage 1. Stage 3 reproduced the cause with a test (see
+"Confirm first with a failing test") and settled three points with the user ("Decisions after the design").
 
 ## Problem
 
@@ -92,8 +93,9 @@ row with Copy, Copy as JSON and Close (`logs/details.rs:329-349`). The **scroll 
 ### The header at the top
 
 - **R7.** At every scroll offset, exactly one heading row is at the top edge, and it names the **section in view**: the
-  section whose box covers the top edge. Test: at a series of offsets, one element with the pinned header's id is
-  present, its top equals the top edge, and its label is the title of the section whose bounds contain the top edge.
+  section whose box covers the top edge. Test (follows R8): at a series of offsets, exactly one heading, either the
+  pinned copy or the section's own heading, has its top at the top edge, and its label is the title of the section
+  whose bounds contain the top edge.
 - **R8.** At offset 0, and when all content fits without scrolling, the heading at the top edge is the first section's
   own heading in its normal place. No second copy of it shows.
 - **R9.** Handover. As the next section's heading reaches the pinned heading, it pushes the pinned heading up. The two
@@ -158,16 +160,30 @@ row with Copy, Copy as JSON and Close (`logs/details.rs:329-349`). The **scroll 
 - **R25.** A release-mode budget test (name contains `budget`) scrolls through the R23 body by wheel and reports frame
   times against design §10.2: p99 at most 8.3 ms, no frame over 16.7 ms, UI-thread CPU per frame p99 at most 4 ms. It
   reports on CI and fails only with `TRACEFLARE_BUDGETS=strict`, like the existing budget tests.
-- **R26.** Scrolling the pane rebuilds neither the list beside it nor the shell chrome (render counters in `perf.rs`, as
-  in `scrolling_the_table_rebuilds_neither_the_toolbar_nor_the_chrome`).
+- **R26.** Scrolling the pane does not rebuild the shell chrome: the title bar, the sidebar, the session strip and the
+  tool's toolbar (render counters in `perf.rs`, as in `scrolling_the_table_rebuilds_neither_the_toolbar_nor_the_chrome`).
+  The list beside the pane may re-render, as it does today. If the R25 budget test misses its limits, moving the list
+  into a cached view of its own comes back as a task.
+
+## Decisions after the design
+
+The user settled these after stage 2 (issue comment "Stage 2 passed"):
+
+- **R26 is narrowed to the shell chrome.** Scrolling the details already re-renders the list beside them today, so
+  this is no regression. Measured at stage 3 on PR 8's head: six wheel steps over the pane re-render `NetworkView` or
+  `LogsView` 12 times and, in Logs, build 384 list rows; the title bar, sidebar, strip and toolbars render 0 times.
+- **R7's test follows R8**: at every offset exactly one heading, the pinned copy or the section's own, is at the top
+  edge.
+- **The 2 px larger gap between a heading and its content is accepted** (specs §2).
 
 ## Confirm first with a failing test
 
-Nothing here was built or run. The implementer writes these tests first and sees them fail on the base:
+The implementer writes these tests first and sees them fail on the base:
 
-1. R1 in Network: with a 200-line response body and the pane at 960 x 600, a wheel of -100 px over `net-body-lines`
-   moves both `net-sec-response-body` and the first visible body line, and the line moves by more than the heading.
-   This confirms the cause.
+1. R1 in Network. **Confirmed at stage 3** on PR 8's head (95ed8f0): a response body of 200 lines, the window
+   1280 x 1000 (pane beside the list) and 960 x 1000 (pane over the list), one wheel of -100 px over
+   `net-body-line-2`. In both layouts `net-sec-response-body` moves 100 px and `net-body-line-10` moves 200 px. The
+   test text is in [plan.md](plan.md), "The failing test".
 2. R1 in Logs: a record with an error, 30 stack frames and a 200-line message at `WINDOW_MIN`. A wheel over
    `logs-details-stack` moves the stack and not `details-section-message`. Also read the message box height: the
    inference that it gets little or no height in a short pane is unconfirmed.

@@ -2,17 +2,15 @@
 
 ## Where work happens
 
-These points are the maintainer's working agreement for agents. They are not stated in the repo's other
-docs.
+These points describe how work runs in this fork. They are not upstream project rules.
 
 - Work happens in the fork **MezzLasha/traceflare** (git remote `fork`). Branch from `master`, push to
   `fork`, and open pull requests inside the fork with base `master`.
 - The git remote `origin` is upstream **TraceFlareDev/traceflare**. Treat it as read only. A pull request
   to upstream needs the user's explicit go each time. Never push there.
-- Refer to an issue in a pull request without a closing keyword (no `Fixes #N`), so merging does not close
-  it. The repo's [PR template](../../.github/pull_request_template.md) suggests `Fixes #12`; the
-  maintainer's instruction wins.
-- Do not merge pull requests unless asked.
+- An intermediate pull request refers to its issue without a closing keyword, so that the issue stays open
+  until the last stage. A pull request that finishes an issue may use one, as the
+  [PR template](../../.github/pull_request_template.md) suggests.
 - Commit and PR conventions from the repo: [code-style.md](code-style.md), CONTRIBUTING.md. Checks to run
   first: [testing.md](testing.md).
 
@@ -40,8 +38,8 @@ Full procedure: [`docs/releasing.md`](../releasing.md). Design:
   stapled), `traceflare-<version>-windows-x86_64.zip` (unsigned), `traceflare-<version>-linux-x86_64.tar.gz`
   (glibc 2.39 or newer), and `SHA256SUMS`.
 - Signing secrets live in the `release` environment (see [security.md](security.md)). The maintainer
-  reviews and publishes the draft, and a tag ruleset limits who may create `v*` tags (releasing.md). As a
-  working agreement, an agent does not tag, publish or touch secrets unless asked.
+  reviews and publishes the draft, and a tag ruleset limits who may create `v*` tags (releasing.md). An
+  agent does not tag, publish or touch secrets unless asked.
 - Release notes: GitHub generates them for the draft (`--generate-notes` in `release.yml`). A changelog
   file: none in the repo.
 - The 0.1.0 pre-release was built under the name IsolateScope; the project was then renamed to TraceFlare

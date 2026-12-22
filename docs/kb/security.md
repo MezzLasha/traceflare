@@ -64,5 +64,4 @@ Full detail: [releasing.md](../releasing.md) ("Secrets", "Protecting the signing
 ## Public repository hygiene
 
 The repository is public (design §12.1). Keep local paths, personal details and secrets out of docs,
-commits and pull request text. This is the maintainers' instruction for the knowledge base, not a rule
-in an existing repo document.
+commits and pull request text. No other repo document states this rule.

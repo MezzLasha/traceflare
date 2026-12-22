@@ -8,6 +8,7 @@ use crate::actions::{
     ToggleFullScreen, ToggleRecording, ZoomIn, ZoomOut, ZoomToFit,
 };
 use crate::nav::Tool;
+use crate::tools::details_split::overlay_tab_bindings;
 use gpui_kit::KeyBinding;
 use gpui_kit::base::actions::{SelectDown, SelectUp};
 
@@ -61,6 +62,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         OpenPalette,
         None,
     )];
+    out.extend(overlay_tab_bindings());
     const DIGITS: [(&str, &str); 7] = [
         ("cmd-1", "ctrl-1"),
         ("cmd-2", "ctrl-2"),

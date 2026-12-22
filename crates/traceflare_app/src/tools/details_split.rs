@@ -11,12 +11,23 @@ use gpui_kit::base::animation::cubic_bezier;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::{
     AnimationExt as _, AnyElement, AppContext as _, Context, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Styled as _,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Styled as _,
     TestSupportExt as _, Window, canvas, div,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use traceflare_ui::tokens::{layout, motion};
+
+gpui_kit::actions!(details_split, [OverlayTab, OverlayTabPrev]);
+
+const COVERED_BODY: &str = "DetailsCoveredBody";
+
+pub(crate) fn overlay_tab_bindings() -> [KeyBinding; 2] {
+    [
+        KeyBinding::new("tab", OverlayTab, Some(COVERED_BODY)),
+        KeyBinding::new("shift-tab", OverlayTabPrev, Some(COVERED_BODY)),
+    ]
+}
 
 #[cfg(test)]
 thread_local! {
@@ -60,9 +71,10 @@ pub(crate) struct DetailsSplit {
     state: Entity<ResizableState>,
     /// Window width minus body width, measured at the last prepaint; `None` before the first.
     inset: Rc<Cell<Option<Pixels>>>,
-    /// Tracks the focus inside the pane. In the overlay it also keeps Tab there once focus is
-    /// there, so Tab never lands on the list the overlay covers.
-    trap: FocusHandle,
+    // gpui-base registers a weak handle. Give each layout its own focus scope so the overlay
+    // registration cannot follow the pane into the split.
+    pane_focus: RefCell<Option<(Layout, FocusHandle)>>,
+    overlay_end: FocusHandle,
 }
 
 impl DetailsSplit {
@@ -72,7 +84,8 @@ impl DetailsSplit {
             floor,
             state: cx.new(|_| ResizableState::default()),
             inset: Rc::new(Cell::new(None)),
-            trap: cx.focus_handle(),
+            pane_focus: RefCell::new(None),
+            overlay_end: cx.focus_handle().tab_index(isize::MAX).tab_stop(false),
         }
     }
 
@@ -81,8 +94,8 @@ impl DetailsSplit {
         layout_at(self.inset.get(), window.viewport_size().width, self.floor)
     }
 
-    /// `list` alone, beside `pane`, or under `pane`, by [`Self::layout`]. When the pane goes
-    /// while it holds the keyboard focus, `list_focus` takes it.
+    /// `list` alone, beside `pane`, or under `pane`, by [`Self::layout`]. If the pane holds focus,
+    /// a layout switch moves it to the new pane container and closing moves it to `list_focus`.
     pub fn render<V: 'static>(
         &self,
         list: AnyElement,
@@ -91,10 +104,29 @@ impl DetailsSplit {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> AnyElement {
-        if pane.is_none() && self.trap.contains_focused(window, cx) {
-            window.focus(list_focus, cx);
-        }
         let layout = self.layout(window);
+        let mut pane_focus = self.pane_focus.borrow_mut();
+        let previous_layout = pane_focus.as_ref().map(|(layout, _)| *layout);
+        let next_layout = pane.is_some().then_some(layout);
+        if previous_layout != next_layout {
+            let had_pane_focus = pane_focus
+                .as_ref()
+                .is_some_and(|(_, handle)| handle.contains_focused(window, cx));
+            *pane_focus = next_layout.map(|layout| {
+                let handle = cx.focus_handle().tab_stop(false);
+                let handle = match layout {
+                    Layout::Overlay => handle.tab_index(isize::MIN),
+                    Layout::SideBySide => handle,
+                };
+                (layout, handle)
+            });
+            if had_pane_focus {
+                let target = pane_focus.as_ref().map_or(list_focus, |(_, handle)| handle);
+                window.focus(target, cx);
+            }
+        }
+        let pane = pane.zip(pane_focus.as_ref());
+
         let owner = cx.entity_id();
         let inset = self.inset.clone();
         let floor = self.floor;
@@ -124,9 +156,9 @@ impl DetailsSplit {
             .w_full()
             .min_w_0()
             .child(measure);
-        match (pane, layout) {
-            (None, _) => body.child(list),
-            (Some(pane), Layout::SideBySide) => body.child(
+        match pane {
+            None => body.child(list),
+            Some((pane, (Layout::SideBySide, focus))) => body.child(
                 h_resizable(self.ids.split)
                     .with_state(&self.state)
                     .child(resizable_panel().child(list))
@@ -135,17 +167,35 @@ impl DetailsSplit {
                             .size(layout::DETAILS_WIDTH)
                             .size_range(layout::DETAILS_MIN..layout::DETAILS_MAX)
                             .flex_none()
-                            .child(div().size_full().track_focus(&self.trap).child(pane)),
+                            .child(div().size_full().track_focus(focus).child(pane)),
                     ),
             ),
-            (Some(pane), Layout::Overlay) => body.child(list).child(self.overlay(pane)),
+            Some((pane, (Layout::Overlay, focus))) => {
+                let start = focus.clone();
+                let end = self.overlay_end.clone();
+                body.child(
+                    div()
+                        .size_full()
+                        .key_context(COVERED_BODY)
+                        .on_action(move |_: &OverlayTab, window, cx| {
+                            window.focus(&start, cx);
+                            window.focus_next(cx);
+                        })
+                        .on_action(move |_: &OverlayTabPrev, window, cx| {
+                            window.focus(&end, cx);
+                            window.focus_prev(cx);
+                        })
+                        .child(list),
+                )
+                .child(self.overlay(pane, focus))
+            }
         }
         .into_any_element()
     }
 
     /// `pane` over the whole body. It fades in once, when it appears; a selection change inside
     /// an open overlay keeps the same animation and does not replay it.
-    fn overlay(&self, pane: AnyElement) -> impl IntoElement {
+    fn overlay(&self, pane: AnyElement, focus: &FocusHandle) -> impl IntoElement {
         let [x1, y1, x2, y2] = motion::EASE_OUT;
         div()
             .id(self.ids.overlay)
@@ -154,8 +204,10 @@ impl DetailsSplit {
             .inset_0()
             // Clicks, hover and the wheel stop here instead of reaching the list underneath.
             .occlude()
+            .tab_group()
             .child(pane)
-            .focus_trap(self.ids.overlay, &self.trap)
+            .child(div().absolute().track_focus(&self.overlay_end))
+            .focus_trap(self.ids.overlay, focus)
             .with_animation(
                 self.ids.overlay,
                 Animation::new(motion::OVERLAY).with_easing(cubic_bezier(x1, y1, x2, y2)),
@@ -866,7 +918,8 @@ mod tests {
                 case.open_details(&shell, cx);
                 case.focus_list(&shell, cx);
                 assert!(case.tab_to(case.close(), 12, cx), "{case:?} at {from}");
-                resize(cx, to);
+                cx.simulate_resize(size(px(to), px(800.)));
+                cx.update(|window, cx| window.render_frame(cx));
                 let live = Case::focus_is_live(&shell, cx);
                 cx.simulate_keystrokes("escape");
                 frame(cx);
@@ -893,6 +946,33 @@ mod tests {
             assert!(case.tab_to(case.close(), 12, cx));
             cx.simulate_keystrokes("tab");
             assert_eq!(case.focused_control(cx), None, "{case:?}: Tab still traps focus");
+        }
+    }
+
+    per_tool! {
+        fn resizing_an_open_pane_preserves_search_and_palette_focus(case, cx) {
+            let (_shell, cx) = case.open(cx, 1280.);
+            let focused = |cx: &mut VisualTestContext| {
+                cx.update(|window, cx| window.focused(cx).expect("a focused element"))
+            };
+            match case {
+                Case::Performance => click(cx, "frames-filter"),
+                _ => press(cx, "cmd-f", "ctrl-f"),
+            }
+            frame(cx);
+            let search = focused(cx);
+            resize(cx, case.narrow());
+            assert_eq!(focused(cx), search);
+            assert!(exists(cx, case.overlay()));
+
+            press(cx, "cmd-k", "ctrl-k");
+            frame(cx);
+            let palette = focused(cx);
+            assert_ne!(palette, search);
+            resize(cx, 1280.);
+            assert_eq!(focused(cx), palette);
+            assert!(exists(cx, case.pane()));
+            assert!(!exists(cx, case.overlay()));
         }
     }
 

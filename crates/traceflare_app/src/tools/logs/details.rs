@@ -342,8 +342,10 @@ impl LogsView {
                             .on_click(cx.listener(move |this, _, _, cx| this.copy_json(seq, cx))),
                     )
                     .child(button("logs-details-close", "Close").on_click(cx.listener(
-                        |this, _, _, cx| {
+                        |this, _, window, cx| {
                             this.close_details(cx);
+                            // The button is leaving the tree, so focus goes back to the list.
+                            window.focus(&this.focus_handle(), cx);
                         },
                     ))),
             )

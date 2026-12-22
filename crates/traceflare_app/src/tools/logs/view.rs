@@ -16,15 +16,15 @@ use crate::keymap::LOGS_LIST_CONTEXT;
 use crate::nav::{EntryId, TimeRange};
 use crate::session_model::SessionModel;
 use crate::shell::strip::format_offset;
+use crate::tools::details_split::{DetailsSplit, Layout, SplitIds};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::resizable::{ResizablePanelEvent, ResizableState};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Pixels,
-    Render, ScrollEvent, ScrollStrategy, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window, div,
-    relative, uniform_list,
+    InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Render,
+    ScrollEvent, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, UniformListScrollHandle, Window, div, relative,
+    uniform_list,
 };
 use std::ops::Range;
 use std::sync::Arc;
@@ -37,7 +37,7 @@ use traceflare_store::log_query::{
 use traceflare_store::logs::{LogLevel, LogRow, LogSource};
 use traceflare_store::time::SessionTime;
 use traceflare_ui::theme::TokensExt as _;
-use traceflare_ui::tokens::{alpha, font, motion, radius, row, space, table};
+use traceflare_ui::tokens::{alpha, font, layout, motion, radius, row, space, table};
 
 #[cfg(test)]
 thread_local! {
@@ -227,9 +227,8 @@ pub struct LogsView {
     first_phases: usize,
     pub(super) details_open: bool,
     pub(super) details: super::details::DetailsState,
-    split: Option<Entity<ResizableState>>,
-    pub(super) details_width: Pixels,
-    _split_sub: Option<Subscription>,
+    /// The list beside the details pane, or the pane over the list.
+    split: DetailsSplit,
     _search_sub: Subscription,
     _session: Subscription,
 }
@@ -289,9 +288,15 @@ impl LogsView {
             first_phases: 0,
             details_open: false,
             details: super::details::DetailsState::default(),
-            split: None,
-            details_width: traceflare_ui::tokens::layout::DETAILS_WIDTH,
-            _split_sub: None,
+            split: DetailsSplit::new(
+                SplitIds {
+                    split: "logs-split",
+                    body: "logs-body",
+                    overlay: "logs-details-overlay",
+                },
+                layout::LOGS_LIST_MIN,
+                cx,
+            ),
             _search_sub: search_sub,
             _session: observed,
         };
@@ -1324,40 +1329,6 @@ impl LogsView {
             .into_any_element()
     }
 
-    /// The list beside the details pane, in a split the user can resize.
-    fn with_details(&mut self, list: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        use gpui_kit::component::resizable::{h_resizable, resizable_panel};
-        use traceflare_ui::tokens::layout;
-        let state = match &self.split {
-            Some(state) => state.clone(),
-            None => {
-                let state = cx.new(|_| ResizableState::default());
-                self._split_sub = Some(cx.subscribe(
-                    &state,
-                    |this, state, _: &ResizablePanelEvent, cx| {
-                        if let Some(&w) = state.read(cx).sizes().last() {
-                            this.details_width = w;
-                        }
-                    },
-                ));
-                self.split = Some(state.clone());
-                state
-            }
-        };
-        let details = self.render_details(cx);
-        h_resizable("logs-split")
-            .with_state(&state)
-            .child(resizable_panel().child(list))
-            .child(
-                resizable_panel()
-                    .size(self.details_width)
-                    .size_range(layout::DETAILS_MIN..layout::DETAILS_MAX)
-                    .flex_none()
-                    .child(details),
-            )
-            .into_any_element()
-    }
-
     /// Shown instead of "no lines match" while the scan that would tell is still running.
     fn searching_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.tokens();
@@ -1474,11 +1445,11 @@ impl Render for LogsView {
             self.rows_list(cx)
         };
         let list = self.list_area(body, cx);
-        let content = if self.details_open {
-            self.with_details(list, cx)
-        } else {
-            list
-        };
+        // Over the list, the pane shows nothing until a line is selected.
+        let pane = (self.details_open
+            && (self.selected.is_some() || self.split.layout(window) == Layout::SideBySide))
+            .then(|| self.render_details(cx));
+        let content = self.split.render(list, pane, window, cx);
         div()
             .size_full()
             .flex()

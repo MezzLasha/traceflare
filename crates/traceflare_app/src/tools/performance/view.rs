@@ -15,6 +15,7 @@ use crate::nav::{EntryId, Location, Page, Selection, TimeRange, Tool};
 use crate::session_model::SessionModel;
 use crate::shell::sidebar::tool_icon;
 use crate::shell::strip::format_offset;
+use crate::tools::details_split::{DetailsSplit, SplitIds};
 use crate::tools::{OpenLocation, ReplaceLocation};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -74,8 +75,10 @@ pub struct PerformanceView {
     /// The pane's elements, a cached view of its own: it is built again only when what it shows
     /// changes, not whenever the page is notified.
     pub(super) pane: Entity<Facet<PerformanceView>>,
+    /// The frames list beside the details pane, or the pane over the list.
+    split: DetailsSplit,
     chart: Entity<FrameChart>,
-    list: Entity<FramesList>,
+    pub(super) list: Entity<FramesList>,
     /// The CPU tab.
     cpu: Entity<CpuTab>,
     /// The Rebuilds tab.
@@ -146,6 +149,15 @@ impl PerformanceView {
             selection: None,
             details: DetailsState::default(),
             pane,
+            split: DetailsSplit::new(
+                SplitIds {
+                    split: "perf-split",
+                    body: "perf-body",
+                    overlay: "frame-details-overlay",
+                },
+                layout::FRAMES_LIST_MIN,
+                cx,
+            ),
             chart,
             list,
             cpu,
@@ -517,7 +529,7 @@ impl PerformanceView {
     }
 
     /// The Frames tab: the chart over the table, or the empty state.
-    fn render_frames(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_frames(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let snap = self.session.read(cx).snapshot().clone();
         if snap.frames.is_empty() {
@@ -628,7 +640,26 @@ impl PerformanceView {
             )
             .children(tooltip)
             .into_any_element();
-        self.with_details(main, cx)
+        let list = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(main)
+            .into_any_element();
+        let pane = self.details.is_open().then(|| {
+            self.pane
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element()
+        });
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(self.split.render(list, pane, window, cx))
+            .into_any_element()
     }
 }
 
@@ -663,7 +694,7 @@ impl Render for PerformanceView {
             }
         }
         let body = if self.tab == PerfTab::Frames {
-            self.render_frames(cx)
+            self.render_frames(window, cx)
         } else if self.tab == PerfTab::Cpu {
             div()
                 .flex_1()

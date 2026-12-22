@@ -13,17 +13,14 @@ use crate::tools::OpenLocation;
 use crate::tools::related::{Kind, RelatedState, link};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Size;
-use gpui_kit::component::resizable::{
-    ResizablePanelEvent, ResizableState, h_resizable, resizable_panel,
-};
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, Hsla, Image,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Task,
-    TestSupportExt as _, UniformListScrollHandle, div, img, relative, uniform_list,
+    AnyElement, AppContext as _, ClipboardItem, Context, Hsla, Image, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Task, TestSupportExt as _, UniformListScrollHandle, div, img, relative,
+    uniform_list,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -155,9 +152,6 @@ struct Load {
 /// The details pane's state.
 pub(super) struct DetailsState {
     pub(super) open: bool,
-    split: Option<Entity<ResizableState>>,
-    width: Pixels,
-    split_sub: Option<Subscription>,
     collapsed: HashSet<&'static str>,
     cache: HashMap<BodyKey, Slot>,
     /// The cache keys the last draw wanted; the rest are dropped.
@@ -176,9 +170,6 @@ impl DetailsState {
     pub(super) fn new() -> Self {
         Self {
             open: false,
-            split: None,
-            width: layout::DETAILS_WIDTH,
-            split_sub: None,
             collapsed: HashSet::new(),
             cache: HashMap::new(),
             wanted: Vec::new(),
@@ -578,38 +569,6 @@ impl NetworkView {
 
     // ---- layout ----
 
-    /// `list` beside the details pane, in a split the user can resize.
-    pub(super) fn with_details(&mut self, list: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        let state = match &self.details.split {
-            Some(state) => state.clone(),
-            None => {
-                let state = cx.new(|_| ResizableState::default());
-                self.details.split_sub = Some(cx.subscribe(
-                    &state,
-                    |this, state, _: &ResizablePanelEvent, cx| {
-                        if let Some(&w) = state.read(cx).sizes().last() {
-                            this.details.width = w;
-                        }
-                    },
-                ));
-                self.details.split = Some(state.clone());
-                state
-            }
-        };
-        let pane = self.render_details(cx);
-        h_resizable("net-split")
-            .with_state(&state)
-            .child(resizable_panel().child(list))
-            .child(
-                resizable_panel()
-                    .size(self.details.width)
-                    .size_range(layout::DETAILS_MIN..layout::DETAILS_MAX)
-                    .flex_none()
-                    .child(pane),
-            )
-            .into_any_element()
-    }
-
     fn mono_row() -> gpui_kit::Div {
         div()
             .flex_none()
@@ -621,7 +580,7 @@ impl NetworkView {
             .whitespace_nowrap()
     }
 
-    fn render_details(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_details(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = *cx.tokens();
         let shell = div()
             .id("net-details")
@@ -757,8 +716,11 @@ impl NetworkView {
                         )
                         .child(div().flex_1())
                         .child(action_button("net-details-close", "Close", &t).on_click(
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(|this, _, window, cx| {
                                 this.close_details(cx);
+                                // The button is leaving the tree, so focus goes back to the list.
+                                let list = this.focus_handle(cx);
+                                window.focus(&list, cx);
                             }),
                         )),
                 );

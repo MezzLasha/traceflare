@@ -64,8 +64,8 @@ frame or compare Android release builds with CSV recordings.
 ## Install
 
 Find downloads on the [Releases page](https://github.com/TraceFlareDev/traceflare/releases).
-The v0.1.0 prerelease predates the rename and still uses the IsolateScope name.
-Build from source for the current TraceFlare features, including Android Device Monitor.
+Android Device Monitor and Logcat need v0.2.0 or newer. The older v0.1.0 prerelease
+still uses the previous name, IsolateScope.
 On first launch, TraceFlare copies settings from an earlier installation if present.
 The original settings remain in place.
 Each release lists these files, plus `SHA256SUMS` to check them:

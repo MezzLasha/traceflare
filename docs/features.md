@@ -11,9 +11,8 @@ release without changing the app.
 [Connect](#choose-a-connection) · [Performance](#performance) · [Timeline](#timeline) · [Network](#network) · [Logs](#logs) · [Memory](#memory) · [Android](#android-device-monitor) · [Shortcuts](#keyboard-shortcuts)
 
 > [!NOTE]
-> This guide covers the current source build. The v0.1.0 prerelease predates Android
-> Device Monitor and Logcat. [Build TraceFlare from source](../README.md#build-from-source)
-> to use those tools.
+> This guide covers TraceFlare v0.2.0. Android Device Monitor and Logcat are not in the
+> older v0.1.0 prerelease. [Install the latest version](../README.md#install) to use them.
 
 ## Choose a connection
 

@@ -67,6 +67,8 @@ edge cuts it. Evidence:
   and below-minimum runs, for all three tabs. Network at 960 then gives list 472, pane 280.
 - That intervention alone is not a fix: Network's table is then 512 wide at window 1000 but its column headers still reach
   x=964, past the list's right edge (720) and over the pane. The list must clip or scroll its own content.
+  Stage 2 update: those headers sit inside the table's own sideways scroll area, which clips them. With the intervention
+  the table scrolls sideways (measured, see specs.md §6), so the page-area change is the fix for C1.
 
 **C2, a real defect, but not the cause of any overflow: the pane's stored width is not capped.** The lead about
 `resize_panel_at_handle` in gpui-base 0.10.0 is confirmed in effect and wrong as the overflow cause. When the pane is dragged
@@ -91,28 +93,34 @@ stored width) but are not themselves the cause. Performance has no separate "ope
 ## Requirements
 
 "Body" is the tool body below the tool's toolbar and tabs, as wide as the page (window minus 208). "List floor" is the
-narrowest the list can be while showing all of its columns unclipped: Network 1006, Performance 541, Logs 472 (what it gets
-at the minimum window beside a 280 pane; Logs has no natural width). "Fits" means body ≥ list floor + 280.
+narrowest the list may be beside the pane: Network 640 (user decision on A1; the table scrolls sideways to reach the
+columns that do not fit, R14), Performance 541 (its natural width: all columns unclipped), Logs 472 (what it gets at the
+minimum window beside a 280 pane; Logs has no natural width). "Fits" means body ≥ list floor + 280.
 
 1. **Fit rule.** The tool shows list and pane side by side when the body fits, else the narrow layout (R6). Switch points by
-   window width: Network 1494, Performance 1029, Logs none inside the app (always fits, 960 and up).
+   window width: Network 1128, Performance 1029, Logs none inside the app (always fits, 960 and up). The default
+   1280 window is side by side in all three tools.
    Check: bounds of the pane and list at each switch width minus and plus 1.
 2. **Nothing off screen.** At every window from 960 x 600 up, in either layout, after any sequence of drags and resizes, the right edge
    of the list, the pane and the overlay is at or left of the window's right edge, and so is every control inside the pane
    (Close, Copy).
    Check: read `bounds()` of `net-details`, `logs-details`, `frame-details` (and their close buttons) against the viewport.
-3. **Divider limits.** Side by side, the pane is 280 to 640 wide and the list is at least its floor. Dragging left stops at the smaller of 640
+3. **Divider limits.** Side by side, the pane is 280 to 640 wide and the list is at least its floor (Network 640 even though its
+   columns need about 1006; the rest is reached by sideways scrolling, R14). Dragging left stops at the smaller of 640
    and body minus list floor; dragging right stops at 280. Pointer movement beyond a limit changes nothing, and the divider
    is exactly where it stopped.
-   Check: drag far left, far right, left again, in windows 960, 1100, 1280, 1600, 1800.
+   Check: drag far left, far right, left again, in windows 960, 1100, 1280, 1600, 1800, wherever the tool is side by side
+   (Network from 1280, Performance from 1100, Logs at all five).
 4. **No inflated width.** The width the app remembers is always 280 to 640. After a far drag and a window resize (down and
    back up) the pane is the width the user last set, clamped to what fits, never wider because of earlier drags.
-   Check: far-left drag at 1400, resize to 960, resize back: pane returns to 640, and at 960 it is within 280 to 640 with the list at or above its floor.
+   Check: far-left drag at 1400 (Network and Performance also at 1800), resize to the smallest side-by-side width (Logs 960,
+   Network 1128, Performance 1029), resize back: pane returns to the width at the end of the drag, and at the small width it
+   is within 280 to 640 with the list at or above its floor.
 5. **Same limits in all three tools**, from one implementation. The list floors and the pane limits are tokens, not copies in each file.
 6. **Narrow layout.** When the body does not fit, opening the pane (same triggers as today, R9) shows it over the list, covering
    the area the split uses, as wide as the body (assumption A3), with a visible Close button. The list underneath keeps its
    scroll offset and selection.
-   Check: window 960 and 1280 in Network, 960 to 1028 in Performance: pane bounds equal the body bounds.
+   Check: window 960 and 1127 in Network, 960 and 1028 in Performance: pane bounds equal the body bounds.
 7. **Crossing the width.** Window resize across the switch width, either way, changes layout only. Selection, open state, scroll
    offset and the remembered width are unchanged. A pane that was open stays open (side by side or overlay).
    Check: open, resize across, read `details_open()` / selection / pane id; resize back, pane width equals the width before.
@@ -128,7 +136,12 @@ at the minimum window beside a 280 pane; Logs has no natural width). "Fits" mean
     and the overlay follows the selection. Tab from the list reaches the overlay's controls. After Close (button or Esc) focus is on the list.
 12. **Both themes, reduced motion, and tokens.** No hard-coded values (design-language.md); the overlay follows the existing
     motion token and reduced-motion rule.
-13. **Tests.** GPUI layout tests per tool at 960 x 600, 1280 x 800 and one wide size for R1 to R10, with the drag and resize sequences above.
+13. **Tests.** GPUI layout tests per tool at 960 x 600, 1280 x 800 and one wide size for R1 to R10 and R14, with the drag and resize sequences above.
+14. **Every Network column is reachable.** Whenever the Network list is narrower than its columns (side by side at any
+    width, or with no pane open in a window below about 1214), the table scrolls sideways to its last column (Waterfall).
+    Header and rows move together, and nothing is drawn past the list's right edge.
+    Check: 960 x 600 with no pane, and 1280 x 800 with the pane open: scroll sideways to the end; the Waterfall header and
+    a row's Waterfall cell share the same left edge, and both lie inside the list's bounds.
 
 ## Out of scope
 
@@ -141,7 +154,9 @@ at the minimum window beside a 280 pane; Logs has no natural width). "Fits" mean
 
 None is BLOCKING. Each has an assumption that changes one constant or one branch.
 
-- **A1, list floors.** Assumed: the list's natural width (Network 1006, Performance 541), so Network switches to the overlay below a 1494 window, which includes the default 1280. Alternative: let the Network table scroll sideways and use a lower floor (for example 640, switch at 1128). One constant per tool.
+- **A1, list floors. Settled by the user:** Network's floor is 640, so Network uses the overlay below a 1128 window and is
+  side by side at 1128 and above, the default 1280 included. The Network table scrolls sideways to reach columns that do
+  not fit (R14). Performance keeps its natural width, 541.
 - **A2, Logs floor.** Assumed 472, so Logs never narrows inside the app but the shared code still supports it. Raise it to narrow Logs.
 - **A3, overlay size.** Assumed full body width. Alternative: 640 at most, right-aligned.
 - **A4, single click.** The user wrote "selecting an item opens the details". Assumed the same trigger as side by side (Enter or double-click in Network and Logs, selection in Performance), because a single-click overlay would cover the list the user is scanning. Reversible: open on select in the narrow layout only.

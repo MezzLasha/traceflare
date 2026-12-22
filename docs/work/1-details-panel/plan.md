@@ -108,6 +108,8 @@ Close id, list focus handle), plus the pinning assertions in `tokens.rs`:
   `escape_while_no_frame_matches_the_filter_keeps_a_working_focus` (a typed filter, R8). In
   `crossing_the_switch_width_changes_only_the_layout` Performance's scroll is the table's real first row, and the Esc
   tests assert where the focus is afterwards.
+- Loop 2 flags (R11): press Tab and Shift+Tab from every covered stop in each tool. Focus Close and resize in
+  each direction, then press Esc immediately. After an overlay becomes a side-by-side pane, verify that Tab can leave it.
 - `the_overlay_fades_in_unless_motion_is_reduced` (R12): the **reduced-motion check** the spec left to the plan. The
   gpui-kit test module does not inspect pixels, so a test-only thread-local records the animator's last progress value
   (precedent: `CELLS` in `network/table.rs`). With `cx.set_reduce_motion(true)` the first frame records 1.0. Without

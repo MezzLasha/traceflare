@@ -1192,6 +1192,9 @@ impl Render for MainWindow {
                             .id("page-area")
                             .relative()
                             .flex_1()
+                            // Without this the page grows to its content's minimum width and
+                            // runs past the window's right edge.
+                            .min_w_0()
                             .h_full()
                             .bg(Hsla::from(t.bg))
                             .child(page)
@@ -2658,5 +2661,126 @@ mod tests {
             view.read_with(cx, |v, _| v.selection()),
             Some(Selection::Heap(HeapId(0)))
         );
+    }
+
+    // ---- Page width ----
+
+    fn bounds_of(
+        cx: &mut gpui_kit::VisualTestContext,
+        id: &'static str,
+    ) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            window.find(id).bounds()
+        })
+    }
+
+    fn viewport_width(cx: &mut gpui_kit::VisualTestContext) -> gpui_kit::Pixels {
+        cx.update(|window, _| window.viewport_size().width)
+    }
+
+    #[gpui_kit::test]
+    fn page_area_never_grows_past_the_window(cx: &mut TestAppContext) {
+        use crate::test_support::{open_shell_snapshot, snapshot};
+        use traceflare_ui::tokens::layout::{SIDEBAR_WIDTH, WINDOW_MIN};
+        let snap = snapshot(|w, run| {
+            traceflare_store::synth::perf(w, run, 600, 1, 60);
+            traceflare_store::synth::requests(w, run, 200, 2);
+            traceflare_store::synth::logs(w, run, 200, 3);
+        });
+        let (_shell, cx) = open_shell_snapshot(cx, snap);
+        let pages = [
+            (("cmd-1", "ctrl-1"), "tool-page-timeline"),
+            (("cmd-2", "ctrl-2"), "tool-page-performance"),
+            (("cmd-3", "ctrl-3"), "tool-page-memory"),
+            (("cmd-4", "ctrl-4"), "tool-page-network"),
+            (("cmd-5", "ctrl-5"), "tool-page-logs"),
+            (("cmd-,", "ctrl-,"), "settings-page"),
+        ];
+        for window in [
+            WINDOW_MIN,
+            gpui_kit::size(gpui_kit::px(1280.), gpui_kit::px(800.)),
+        ] {
+            cx.simulate_resize(window);
+            for ((mac, other), id) in pages {
+                press(cx, mac, other);
+                let viewport = viewport_width(cx);
+                let b = bounds_of(cx, id);
+                assert_eq!(
+                    b.size.width,
+                    viewport - SIDEBAR_WIDTH,
+                    "{id} width at {viewport:?}"
+                );
+                assert!(b.right() <= viewport, "{id} right edge at {viewport:?}");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn memory_details_stay_on_screen_at_the_minimum_window(cx: &mut TestAppContext) {
+        use crate::test_support::{connected, heap_record_with, open_shell_fake, snapshot};
+        use traceflare_store::heap::{HeapId, LeakFinding, LeakKind};
+        use traceflare_store::memory::{AllocProfile, AllocRow};
+        let snap = snapshot(|w, run| {
+            let class = w.intern_alloc_class(run, "i/1", "c/1", "Thing", None, None);
+            w.push_alloc_profile(AllocProfile {
+                time: traceflare_store::time::SessionTime(1_000),
+                run,
+                isolate: "i/1".into(),
+                gc: false,
+                heap_used: 0,
+                rows: Arc::from(vec![AllocRow {
+                    class,
+                    instances: 1,
+                    bytes: 32,
+                }]),
+            });
+            heap_record_with(w, run, tiny_heap, |s| {
+                let class = s
+                    .classes
+                    .iter()
+                    .position(|c| &*c.name == "Thing")
+                    .expect("the class") as u32;
+                s.findings = vec![LeakFinding {
+                    kind: LeakKind::UnmountedState,
+                    node: 3,
+                    class,
+                    retained: 32,
+                    path: Vec::new().into(),
+                    culprit: None,
+                    keeps: Vec::new().into(),
+                }]
+                .into();
+                s.findings_total = 1;
+            });
+        });
+        let (shell, cx, fake) = open_shell_fake(cx);
+        fake.snaps.send(snap).unwrap();
+        fake.status.send(connected("demo", false)).unwrap();
+        cx.run_until_parked();
+        cx.simulate_resize(traceflare_ui::tokens::layout::WINDOW_MIN);
+        press(cx, "cmd-3", "ctrl-3");
+        let heap = HeapId(0);
+        let panes = [
+            (
+                Selection::AllocClass(crate::nav::AllocClassId(0)),
+                "class-details",
+            ),
+            (Selection::Leak { heap, finding: 0 }, "leaks-details"),
+            (Selection::HeapNode { heap, node: 3 }, "heap-details"),
+        ];
+        for (selection, id) in panes {
+            let mut to = shell.read_with(cx, |s, _| s.current().clone());
+            to.selection = Some(selection);
+            shell.update_in(cx, |s, w, cx| s.navigate(to, w, cx));
+            cx.run_until_parked();
+            let viewport = viewport_width(cx);
+            let right = bounds_of(cx, id).right();
+            println!(
+                "{id}: right edge {right:?}, viewport {viewport:?}, over {:?}",
+                right - viewport
+            );
+            assert!(right <= viewport, "{id} runs past the window");
+        }
     }
 }

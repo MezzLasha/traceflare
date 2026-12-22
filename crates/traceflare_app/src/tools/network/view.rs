@@ -791,7 +791,9 @@ impl Render for NetworkView {
             && !self.filtered.is_empty()
             && (self.selected.is_some() || self.split.layout(window) == Layout::SideBySide))
             .then(|| self.render_details(cx));
-        let content = self.split.render(body, pane, window, cx);
+        let content = self
+            .split
+            .render(body, &self.focus_handle(cx), pane, window, cx);
         div()
             .size_full()
             .flex()

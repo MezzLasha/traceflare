@@ -15,7 +15,7 @@ use crate::nav::{EntryId, Location, Page, Selection, TimeRange, Tool};
 use crate::session_model::SessionModel;
 use crate::shell::sidebar::tool_icon;
 use crate::shell::strip::format_offset;
-use crate::tools::details_split::{DetailsSplit, SplitIds};
+use crate::tools::details_split::{DetailsSplit, Layout, SplitIds};
 use crate::tools::{OpenLocation, ReplaceLocation};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -574,7 +574,10 @@ impl PerformanceView {
                 }))
                 .child("Latest")
         });
-        let tooltip = self.hover.and_then(|(seq, at)| {
+        // A tooltip is drawn above everything, so it must not outlive the pointer's reach: the
+        // overlay covers the chart, and a click that opens it leaves the hover where it was.
+        let covered = self.details.is_open() && self.split.layout(window) == Layout::Overlay;
+        let tooltip = self.hover.filter(|_| !covered).and_then(|(seq, at)| {
             let f = snap.frames.get(seq)?;
             let ms = |us: u32| format!("{:.1} ms", f64::from(us) / 1000.0);
             let text = format!(
@@ -658,7 +661,10 @@ impl PerformanceView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(self.split.render(list, pane, window, cx))
+            .child(
+                self.split
+                    .render(list, &self.list.read(cx).focus_handle(cx), pane, window, cx),
+            )
             .into_any_element()
     }
 }

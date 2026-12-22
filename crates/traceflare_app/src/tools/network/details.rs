@@ -13,6 +13,7 @@ use crate::tools::OpenLocation;
 use crate::tools::related::{Kind, RelatedState, link};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Size;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
@@ -635,95 +636,99 @@ impl NetworkView {
         let url = rec.url.clone();
         let headers_copy = headers_text(&rec);
 
-        let header =
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .gap(space::S4)
-                .p(space::S12)
-                .border_b(layout::BORDER)
-                .border_color(Hsla::from(t.border))
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(space::S8)
-                        .child(
-                            div()
-                                .id("net-details-method")
-                                .test_support()
-                                .aria_label(SharedString::from(rec.method.clone()))
-                                .flex_none()
-                                .font_weight(font::SEMIBOLD)
-                                .child(rec.method.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("net-details-url")
-                                .test_support()
-                                .aria_label(SharedString::from(url.clone()))
-                                .flex_1()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .font_family(font::MONO)
-                                .text_size(font::DENSE)
-                                .child(url.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(space::S8)
-                        .child(
-                            div()
-                                .id("net-details-status")
-                                .test_support()
-                                .aria_label(SharedString::from(status.clone()))
-                                .text_color(tone(status_tone(&rec)))
-                                .child(status.clone()),
-                        )
-                        .children(duration.clone().map(|d| {
-                            div()
-                                .id("net-details-duration")
-                                .test_support()
-                                .aria_label(SharedString::from(d.clone()))
-                                .text_color(Hsla::from(t.text_muted))
-                                .child(d)
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(space::S8)
-                        .child(
-                            action_button("net-copy-url", "Copy URL", &t).on_click(cx.listener(
-                                move |_, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                                },
-                            )),
-                        )
-                        .child(
-                            action_button("net-copy-headers", "Copy headers", &t).on_click(
-                                cx.listener(move |_, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        headers_copy.clone(),
-                                    ));
-                                }),
-                            ),
-                        )
-                        .child(div().flex_1())
-                        .child(action_button("net-details-close", "Close", &t).on_click(
-                            cx.listener(|this, _, window, cx| {
+        let header = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(space::S4)
+            .p(space::S12)
+            .border_b(layout::BORDER)
+            .border_color(Hsla::from(t.border))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(space::S8)
+                    .child(
+                        div()
+                            .id("net-details-method")
+                            .test_support()
+                            .aria_label(SharedString::from(rec.method.clone()))
+                            .flex_none()
+                            .font_weight(font::SEMIBOLD)
+                            .child(rec.method.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("net-details-url")
+                            .test_support()
+                            .aria_label(SharedString::from(url.clone()))
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal()
+                            .font_family(font::MONO)
+                            .text_size(font::DENSE)
+                            .child(url.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(space::S8)
+                    .child(
+                        div()
+                            .id("net-details-status")
+                            .test_support()
+                            .aria_label(SharedString::from(status.clone()))
+                            .text_color(tone(status_tone(&rec)))
+                            .child(status.clone()),
+                    )
+                    .children(duration.clone().map(|d| {
+                        div()
+                            .id("net-details-duration")
+                            .test_support()
+                            .aria_label(SharedString::from(d.clone()))
+                            .text_color(Hsla::from(t.text_muted))
+                            .child(d)
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(space::S8)
+                    .child(
+                        Button::new("net-copy-url")
+                            .label("Copy URL")
+                            .compact()
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                            })),
+                    )
+                    .child(
+                        Button::new("net-copy-headers")
+                            .label("Copy headers")
+                            .compact()
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    headers_copy.clone(),
+                                ));
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("net-details-close")
+                            .label("Close")
+                            .compact()
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.close_details(cx);
                                 // The button is leaving the tree, so focus goes back to the list.
                                 let list = this.focus_handle(cx);
                                 window.focus(&list, cx);
-                            }),
-                        )),
-                );
+                            })),
+                    ),
+            );
 
         let mut sections: Vec<AnyElement> = Vec::new();
         sections.push(self.section(

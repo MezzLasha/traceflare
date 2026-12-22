@@ -6,11 +6,13 @@
 //! resize picks the right layout in its first frame instead of one frame later.
 
 use gpui_kit::Animation;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::base::animation::cubic_bezier;
 use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
 use gpui_kit::{
-    AnimationExt as _, AnyElement, AppContext as _, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Styled as _, TestSupportExt as _, Window, canvas, div,
+    AnimationExt as _, AnyElement, AppContext as _, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Styled as _,
+    TestSupportExt as _, Window, canvas, div,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -58,6 +60,9 @@ pub(crate) struct DetailsSplit {
     state: Entity<ResizableState>,
     /// Window width minus body width, measured at the last prepaint; `None` before the first.
     inset: Rc<Cell<Option<Pixels>>>,
+    /// Tracks the focus inside the pane. In the overlay it also keeps Tab there once focus is
+    /// there, so Tab never lands on the list the overlay covers.
+    trap: FocusHandle,
 }
 
 impl DetailsSplit {
@@ -67,6 +72,7 @@ impl DetailsSplit {
             floor,
             state: cx.new(|_| ResizableState::default()),
             inset: Rc::new(Cell::new(None)),
+            trap: cx.focus_handle(),
         }
     }
 
@@ -75,14 +81,19 @@ impl DetailsSplit {
         layout_at(self.inset.get(), window.viewport_size().width, self.floor)
     }
 
-    /// `list` alone, beside `pane`, or under `pane`, by [`Self::layout`].
+    /// `list` alone, beside `pane`, or under `pane`, by [`Self::layout`]. When the pane goes
+    /// while it holds the keyboard focus, `list_focus` takes it.
     pub fn render<V: 'static>(
         &self,
         list: AnyElement,
+        list_focus: &FocusHandle,
         pane: Option<AnyElement>,
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> AnyElement {
+        if pane.is_none() && self.trap.contains_focused(window, cx) {
+            window.focus(list_focus, cx);
+        }
         let layout = self.layout(window);
         let owner = cx.entity_id();
         let inset = self.inset.clone();
@@ -124,7 +135,7 @@ impl DetailsSplit {
                             .size(layout::DETAILS_WIDTH)
                             .size_range(layout::DETAILS_MIN..layout::DETAILS_MAX)
                             .flex_none()
-                            .child(pane),
+                            .child(div().size_full().track_focus(&self.trap).child(pane)),
                     ),
             ),
             (Some(pane), Layout::Overlay) => body.child(list).child(self.overlay(pane)),
@@ -144,6 +155,7 @@ impl DetailsSplit {
             // Clicks, hover and the wheel stop here instead of reaching the list underneath.
             .occlude()
             .child(pane)
+            .focus_trap(self.ids.overlay, &self.trap)
             .with_animation(
                 self.ids.overlay,
                 Animation::new(motion::OVERLAY).with_easing(cubic_bezier(x1, y1, x2, y2)),
@@ -247,7 +259,7 @@ mod tests {
     struct State {
         open: bool,
         selected: Option<u32>,
-        /// The first row on screen (Network and Logs).
+        /// The first row on screen.
         first_row: usize,
     }
 
@@ -288,6 +300,15 @@ mod tests {
                 Case::Network => "net-details-close",
                 Case::Logs => "logs-details-close",
                 Case::Performance => "details-close",
+            }
+        }
+
+        /// The controls in the pane's header row, in tab order.
+        fn controls(self) -> &'static [&'static str] {
+            match self {
+                Case::Network => &["net-copy-url", "net-copy-headers", "net-details-close"],
+                Case::Logs => &["logs-copy-text", "logs-copy-json", "logs-details-close"],
+                Case::Performance => &["details-close"],
             }
         }
 
@@ -447,7 +468,11 @@ mod tests {
                     let view = shell.read_with(cx, |s, _| s.logs_view().clone());
                     view.update(cx, |v, _| v.scroll_to_row(row));
                 }
-                Case::Performance => {}
+                Case::Performance => {
+                    let list =
+                        shell.read_with(cx, |s, cx| s.performance_view().read(cx).list().clone());
+                    list.update(cx, |l, cx| l.scroll_to_row(row, cx));
+                }
             }
             frame(cx);
         }
@@ -471,22 +496,54 @@ mod tests {
                     }
                 }),
                 Case::Performance => shell.read_with(cx, |s, cx| {
-                    let selected = s.performance_view().read(cx).selection();
+                    let view = s.performance_view().read(cx);
+                    let selected = view.selection();
                     State {
                         open: selected.is_some(),
                         selected: selected.map(|id| id.seq as u32),
-                        first_row: 0,
+                        first_row: view.list().read(cx).first_visible_row(cx),
                     }
                 }),
             }
         }
 
-        fn list_focused(
+        /// The header control that has the keyboard focus, if any.
+        fn focused_control(self, cx: &mut VisualTestContext) -> Option<&'static str> {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                self.controls().iter().copied().find(|id| {
+                    window
+                        .try_find(*id)
+                        .is_some_and(|e| e.focused() == Some(true))
+                })
+            })
+        }
+
+        /// Presses Tab until `id` has the focus, as a user would; false after `limit` presses.
+        fn tab_to(self, id: &'static str, limit: usize, cx: &mut VisualTestContext) -> bool {
+            for _ in 0..limit {
+                if self.focused_control(cx) == Some(id) {
+                    return true;
+                }
+                cx.simulate_keystrokes("tab");
+                cx.run_until_parked();
+                frame(cx);
+            }
+            self.focused_control(cx) == Some(id)
+        }
+
+        fn focus_list(self, shell: &gpui_kit::Entity<MainWindow>, cx: &mut VisualTestContext) {
+            let handle = self.list_handle(shell, cx);
+            cx.update(|window, cx| window.focus(&handle, cx));
+            frame(cx);
+        }
+
+        fn list_handle(
             self,
             shell: &gpui_kit::Entity<MainWindow>,
             cx: &mut VisualTestContext,
-        ) -> bool {
-            let handle = shell.read_with(cx, |s, cx| match self {
+        ) -> gpui_kit::FocusHandle {
+            shell.read_with(cx, |s, cx| match self {
                 Case::Network => s.network_view().read(cx).focus_handle(cx),
                 Case::Logs => s.logs_view().read(cx).focus_handle(),
                 Case::Performance => s
@@ -495,7 +552,39 @@ mod tests {
                     .list()
                     .read(cx)
                     .focus_handle(cx),
-            });
+            })
+        }
+
+        /// Everything the overlay covers that can take the focus.
+        fn covered_handles(
+            self,
+            shell: &gpui_kit::Entity<MainWindow>,
+            cx: &mut VisualTestContext,
+        ) -> Vec<gpui_kit::FocusHandle> {
+            let mut handles = vec![self.list_handle(shell, cx)];
+            if let Case::Performance = self {
+                shell.read_with(cx, |s, cx| {
+                    let view = s.performance_view().read(cx);
+                    handles.push(view.chart().read(cx).focus_handle().clone());
+                    handles.push(view.list().read(cx).filter_focus_handle(cx));
+                });
+            }
+            handles
+        }
+
+        /// Whether the focused element is on screen. Focus on an element that is not drawn
+        /// leaves every key without a handler.
+        fn focus_is_live(shell: &gpui_kit::Entity<MainWindow>, cx: &mut VisualTestContext) -> bool {
+            let root = shell.read_with(cx, |s, _| s.focus_handle());
+            cx.update(|window, cx| root.contains_focused(window, cx))
+        }
+
+        fn list_focused(
+            self,
+            shell: &gpui_kit::Entity<MainWindow>,
+            cx: &mut VisualTestContext,
+        ) -> bool {
+            let handle = self.list_handle(shell, cx);
             cx.update(|window, _| handle.is_focused(window))
         }
     }
@@ -580,9 +669,7 @@ mod tests {
             case.scroll_to(&shell, 20, cx);
             let before = case.state(&shell, cx);
             assert!(before.open && before.selected.is_some());
-            if !matches!(case, Case::Performance) {
-                assert!(before.first_row > 0, "the list is scrolled");
-            }
+            assert!(before.first_row > 0, "the list is scrolled");
             for width in [case.narrow(), 1280.] {
                 resize(cx, width);
                 assert_eq!(case.state(&shell, cx), before, "{case:?} at {width}");
@@ -664,6 +751,191 @@ mod tests {
         }
     }
 
+    per_tool! {
+        fn tab_from_the_list_reaches_the_pane_controls(case, cx) {
+            let (shell, cx) = case.show(cx, 1280.);
+            for width in [case.narrow(), 1280.] {
+                resize(cx, width);
+                case.open_details(&shell, cx);
+                case.focus_list(&shell, cx);
+                for id in case.controls() {
+                    assert!(case.tab_to(id, 12, cx), "{case:?} at {width}: Tab never reached {id}");
+                }
+                // Back in the list, the pane is closed for the next width.
+                click(cx, case.close());
+            }
+        }
+    }
+
+    per_tool! {
+        fn enter_and_space_activate_the_pane_controls(case, cx) {
+            let (shell, cx) = case.show(cx, case.narrow());
+            for id in case.controls() {
+                for key in ["enter", "space"] {
+                    case.open_details(&shell, cx);
+                    case.focus_list(&shell, cx);
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("untouched".into()));
+                    assert!(case.tab_to(id, 12, cx), "{case:?}: Tab never reached {id}");
+                    // A key press is a key down and a key up; a control activates on the up.
+                    cx.update(|window, cx| window.press(key, cx));
+                    cx.run_until_parked();
+                    frame(cx);
+                    if *id == case.close() {
+                        assert!(!exists(cx, case.pane()), "{id} closes the pane on {key}");
+                        assert!(case.list_focused(&shell, cx), "{id} on {key} returns focus");
+                    } else {
+                        let copied = cx.read_from_clipboard().and_then(|c| c.text());
+                        assert_ne!(copied.as_deref(), Some("untouched"), "{id} copies on {key}");
+                        click(cx, case.close());
+                    }
+                }
+            }
+        }
+    }
+
+    per_tool! {
+        fn tab_never_lands_on_what_the_overlay_covers(case, cx) {
+            let (shell, cx) = case.open(cx, case.narrow());
+            assert!(exists(cx, case.overlay()));
+            let covered = case.covered_handles(&shell, cx);
+            case.focus_list(&shell, cx);
+            // Forward and back, further than the whole ring of tab stops.
+            for key in ["tab", "shift-tab"] {
+                for press in 0..60 {
+                    cx.simulate_keystrokes(key);
+                    cx.run_until_parked();
+                    frame(cx);
+                    let landed = cx.update(|window, _| {
+                        covered.iter().position(|h| h.is_focused(window))
+                    });
+                    assert_eq!(landed, None, "{case:?}: {key} number {press} landed under the overlay");
+                }
+            }
+        }
+    }
+
+    per_tool! {
+        fn escape_with_the_focus_in_the_pane_returns_it_to_the_list(case, cx) {
+            let (shell, cx) = case.show(cx, 1280.);
+            for width in [case.narrow(), 1280.] {
+                resize(cx, width);
+                case.open_details(&shell, cx);
+                case.focus_list(&shell, cx);
+                assert!(case.tab_to(case.close(), 12, cx), "{case:?} at {width}");
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
+                frame(cx);
+                assert!(!exists(cx, case.pane()), "{case:?} at {width}: Esc closes the pane");
+                assert!(case.list_focused(&shell, cx), "{case:?} at {width}: focus is on the list");
+            }
+        }
+    }
+
+    /// The point over frame `seq`'s bar in the frame chart, for a pointer that has to hover and
+    /// click it.
+    fn bar_at(cx: &mut VisualTestContext, seq: usize) -> gpui_kit::Point<Pixels> {
+        let chart = bounds_of(cx, "frame-chart");
+        point(
+            chart.origin.x + px(seq as f32 * 6. + 3.),
+            chart.origin.y + chart.size.height / 2.,
+        )
+    }
+
+    /// Hovers a bar and clicks it without moving the pointer.
+    fn click_bar(cx: &mut VisualTestContext, seq: usize) {
+        let at = bar_at(cx, seq);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        frame(cx);
+    }
+
+    #[gpui_kit::test]
+    fn the_chart_tooltip_does_not_show_over_the_overlay(cx: &mut TestAppContext) {
+        let case = Case::Performance;
+        let (_shell, cx) = case.show(cx, 1280.);
+        for width in [1280., case.narrow()] {
+            resize(cx, width);
+            click_bar(cx, ROW);
+            assert!(
+                exists(cx, case.pane()),
+                "{width}: the click selects the frame"
+            );
+            let overlay = exists(cx, case.overlay());
+            assert_eq!(overlay, width < case.switch());
+            // Beside the list the pointer still hovers the bar, so its tooltip stays.
+            assert_eq!(
+                exists(cx, "frame-tooltip"),
+                !overlay,
+                "{width}: the tooltip"
+            );
+            click(cx, case.close());
+        }
+    }
+
+    #[gpui_kit::test]
+    fn closing_while_no_frame_matches_the_filter_keeps_a_working_focus(cx: &mut TestAppContext) {
+        let case = Case::Performance;
+        let (shell, cx) = case.show(cx, 1280.);
+        // The filter matches frame numbers; none of the 40 frames has 999 in it.
+        click(cx, "frames-filter");
+        cx.simulate_input("999");
+        cx.run_until_parked();
+        frame(cx);
+        assert!(exists(cx, "frames-empty"), "no frame matches the filter");
+        for width in [1280., case.narrow()] {
+            resize(cx, width);
+            click_bar(cx, ROW);
+            assert!(
+                exists(cx, case.pane()),
+                "{width}: the click selects the frame"
+            );
+            click(cx, case.close());
+            assert!(!exists(cx, case.pane()), "{width}");
+            assert!(
+                Case::focus_is_live(&shell, cx),
+                "{width}: Close leaves a focus on screen"
+            );
+            assert!(case.list_focused(&shell, cx), "{width}: and it is the list");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn escape_while_no_frame_matches_the_filter_keeps_a_working_focus(cx: &mut TestAppContext) {
+        let case = Case::Performance;
+        let (shell, cx) = case.show(cx, 1280.);
+        click(cx, "frames-filter");
+        cx.simulate_input("999");
+        cx.run_until_parked();
+        frame(cx);
+        assert!(exists(cx, "frames-empty"), "no frame matches the filter");
+        // Esc in the filter hands the focus to the list.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        frame(cx);
+        assert!(
+            Case::focus_is_live(&shell, cx),
+            "Esc in the filter leaves a focus on screen"
+        );
+        assert!(case.list_focused(&shell, cx), "and it is the list");
+        for width in [1280., case.narrow()] {
+            resize(cx, width);
+            click_bar(cx, ROW);
+            assert!(
+                exists(cx, case.pane()),
+                "{width}: the click selects the frame"
+            );
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            frame(cx);
+            assert!(!exists(cx, case.pane()), "{width}: Esc clears the frame");
+            assert!(
+                Case::focus_is_live(&shell, cx),
+                "{width}: Esc leaves a focus on screen"
+            );
+        }
+    }
+
     per_list_tool! {
         fn escape_in_the_overlay_keeps_the_dismissal_order(case, cx) {
             let (shell, cx) = case.open(cx, case.narrow());
@@ -676,6 +948,7 @@ mod tests {
             assert_eq!(state.selected, selected, "and keeps the selection");
             frame(cx);
             assert!(!exists(cx, case.overlay()));
+            assert!(case.list_focused(&shell, cx), "focus is on the list afterwards");
             cx.simulate_keystrokes("escape");
             cx.run_until_parked();
             assert_eq!(case.state(&shell, cx).selected, None, "the second clears it");
@@ -693,6 +966,10 @@ mod tests {
         assert_eq!(case.state(&shell, cx).selected, None);
         assert!(shell.read_with(cx, |s, _| s.current().range).is_some());
         assert!(!exists(cx, case.overlay()));
+        assert!(
+            Case::focus_is_live(&shell, cx),
+            "focus is on screen afterwards"
+        );
     }
 
     per_list_tool! {

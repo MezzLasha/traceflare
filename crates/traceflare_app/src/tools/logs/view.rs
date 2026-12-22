@@ -1449,7 +1449,7 @@ impl Render for LogsView {
         let pane = (self.details_open
             && (self.selected.is_some() || self.split.layout(window) == Layout::SideBySide))
             .then(|| self.render_details(cx));
-        let content = self.split.render(list, pane, window, cx);
+        let content = self.split.render(list, &self.focus, pane, window, cx);
         div()
             .size_full()
             .flex()

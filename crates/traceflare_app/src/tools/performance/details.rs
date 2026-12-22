@@ -9,6 +9,7 @@ use super::view::PerformanceView;
 use crate::nav::{Location, Page, Selection, Tool};
 use crate::tools::network::model::{format_duration_ns, format_time, status_text};
 use crate::tools::{OpenLocation, ReplaceLocation};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Div, Hsla, InteractiveElement, IntoElement,
@@ -561,14 +562,17 @@ impl PerformanceView {
                 status_label(status),
                 status_colour,
             ))
-            .child(button(&t, "details-close", "Close").on_click(cx.listener(
-                |this, _, window, cx| {
-                    this.close_details(cx);
-                    // The button is leaving the tree, so focus goes back to the list.
-                    let list = this.list.read(cx).focus_handle(cx);
-                    window.focus(&list, cx);
-                },
-            )));
+            .child(
+                Button::new("details-close")
+                    .label("Close")
+                    .compact()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_details(cx);
+                        // The button is leaving the tree, so focus goes back to the list.
+                        let list = this.list.read(cx).focus_handle(cx);
+                        window.focus(&list, cx);
+                    })),
+            );
         let body = div()
             .id("details-body")
             .test_support()

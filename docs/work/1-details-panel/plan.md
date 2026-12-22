@@ -9,7 +9,7 @@ as a sub-issue, with the full brief.
 | Id | What it does | Files | Depends on | Size | Covers | Check |
 | --- | --- | --- | --- | --- | --- | --- |
 | T1 ([#3](https://github.com/MezzLasha/traceflare/issues/3)) | `.min_w_0()` on `page-area`, so no page grows past the window and the Network table scrolls sideways. Measures the Memory tabs with heap data at 960 before and after. | `shell/mod.rs`, `tools/network/view.rs`, `tools/network/table.rs` (test ids on the Waterfall header and cells) | none | medium | C1, R2 (page width), R14; spec §2, §6 | Tests `page_area_never_grows_past_the_window`, `memory_details_stay_on_screen_at_the_minimum_window`, `the_table_scrolls_sideways_to_the_waterfall_column`. Commands below. |
-| T2 ([#4](https://github.com/MezzLasha/traceflare/issues/4)) | New shared `DetailsSplit`: layout chosen at render time from the window width and the measured inset; the pane over the list when list and pane do not fit; the three `with_details` deleted; Close returns focus to the list. Divider behaviour unchanged. | `traceflare_ui/src/tokens.rs`, `tools/details_split.rs` (new), `tools/mod.rs`, `tools/network/{details,view}.rs`, `tools/logs/{details,view}.rs`, `tools/performance/{details,view}.rs`, `test_support.rs` (`bounds_of`) | T1 | large | R1, R2 (overlay), R5, R6, R7 (layout, selection, open state, scroll), R8, R9, R10, R11, R12, R13; spec §1, §3, §5, §7 | Tests listed below. Commands below. |
+| T2 ([#4](https://github.com/MezzLasha/traceflare/issues/4)) | New shared `DetailsSplit`: layout chosen at render time from the window width and the measured inset; the pane over the list when list and pane do not fit; the three `with_details` deleted; Close returns focus to the list. Divider behaviour unchanged. | `traceflare_ui/src/tokens.rs`, `tools/details_split.rs` (new), `tools/mod.rs`, `tools/network/{details,view}.rs`, `tools/logs/{details,view}.rs`, `tools/performance/{details,view,frames_table}.rs`, `test_support.rs` (`bounds_of`) | T1 | large | R1, R2 (overlay), R5, R6, R7 (layout, selection, open state, scroll), R8, R9, R10, R11, R12, R13; spec §1, §3, §5, §7 | Tests listed below. Commands below. |
 | T3 ([#5](https://github.com/MezzLasha/traceflare/issues/5)) | Divider limits inside `DetailsSplit`: list floor, pane maximum from the body, `.fixed()` pane, clamp at drag end. | `tools/details_split.rs`, `test_support.rs` (`drag_divider`) | T2 | small | C2, C3, R2 (after drags), R3, R4, R7 (remembered width), R13; spec §4, §7 | Tests listed below. Commands below. |
 
 Why three and not fewer: T1 is a complete, separately visible fix (every overflow with no pane open, and R14). T3's clamp
@@ -101,6 +101,13 @@ Close id, list focus handle), plus the pinning assertions in `tokens.rs`:
 - `keys_in_the_overlay_move_the_selection_and_the_pane_follows` (R11): Down and j in Network and Logs at 960.
 - `a_single_click_does_not_open_the_overlay` (R9) and `the_overlay_shows_nothing_without_a_selection` (R10): Network
   and Logs at 960.
+- Loop 1 flags, in `tools/details_split.rs` and driven by real input: `tab_from_the_list_reaches_the_pane_controls`,
+  `enter_and_space_activate_the_pane_controls`, `tab_never_lands_on_what_the_overlay_covers` and
+  `escape_with_the_focus_in_the_pane_returns_it_to_the_list` (R11, R8); `the_chart_tooltip_does_not_show_over_the_overlay`
+  (hover and click a bar, R6); `closing_while_no_frame_matches_the_filter_keeps_a_working_focus` and
+  `escape_while_no_frame_matches_the_filter_keeps_a_working_focus` (a typed filter, R8). In
+  `crossing_the_switch_width_changes_only_the_layout` Performance's scroll is the table's real first row, and the Esc
+  tests assert where the focus is afterwards.
 - `the_overlay_fades_in_unless_motion_is_reduced` (R12): the **reduced-motion check** the spec left to the plan. The
   gpui-kit test module does not inspect pixels, so a test-only thread-local records the animator's last progress value
   (precedent: `CELLS` in `network/table.rs`). With `cx.set_reduce_motion(true)` the first frame records 1.0. Without

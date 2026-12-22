@@ -266,6 +266,10 @@ div()
 - **Focus (R11).** Opening moves no focus. Enter in the list or a frame selection opens the overlay, and focus stays on
   the list, which is still in the tree. So Up, Down, j, k and Esc reach the same handlers as side by side, and the pane
   re-renders for the new selection. Tab order follows the tree, and the overlay comes after the list.
+  The header-row controls are `gpui_kit` `Button`s, as in `logs/toolbar.rs`: a tab stop, the library's focus ring on
+  keyboard focus only, Enter and Space. The overlay is a `focus_trap` (`gpui_kit::base::FocusTrapElement`) on a handle
+  `DetailsSplit` owns, so once focus is inside it Tab and Shift+Tab cycle among its controls and never land on the list,
+  chart or filter under it. Source: gpui-base `focus_trap.rs`, `root.rs` `advance_focus`.
 - **Esc (R8).** Unchanged. Network's `capture_action` on `net-list` closes the details first (`network/view.rs:763-768`).
   Logs closes through the shell's `ClearSelection` handler (`shell/mod.rs:625`, `close_logs_details`). Performance's first
   Esc clears the frame selection, which closes the pane.
@@ -273,6 +277,11 @@ div()
   Network calls `focus_table(window, cx)`, Logs focuses its list's focus handle, and Performance focuses the frames table.
   This applies at every width, because a clicked button can hold the focus, and when it disappears focus would be on
   nothing. Whether the click moves focus today is not verified. The test asserts the end state, so it covers both cases.
+  A control now takes the focus by Tab, so `DetailsSplit::render` also takes the list's focus handle: when the pane goes
+  while the handle it tracks in both layouts holds the focus (Esc on a control), the list takes the focus.
+- **Tooltip (R6).** Performance's chart tooltip is a `deferred` draw above everything, so it is not built while the
+  overlay covers the list. A click that opens the overlay leaves `hover` set, because no mouse move reaches the chart.
+- **Empty list (R8).** `FramesList`'s empty state tracks the table's focus handle, so focus sent to the list is on screen.
 - **Triggers (R9).** Unchanged. `DetailsSplit` only lays out what the tool passes.
 - **Nothing selected (R10).** In `Overlay`, Network and Logs pass `None` when no row is selected, and the list shows at
   full width. Side by side keeps today's placeholder.

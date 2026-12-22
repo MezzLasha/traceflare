@@ -11,7 +11,7 @@ reply within a week.
 
 ## Supported versions
 
-TraceFlare is in prerelease. Fixes go into the `master` branch.
+TraceFlare is in early development. Fixes go into the `master` branch.
 
 ## Scope
 

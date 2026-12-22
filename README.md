@@ -76,8 +76,6 @@ Each release lists these files, plus `SHA256SUMS` to check them:
 | Windows (x86_64) | `traceflare-<version>-windows-x86_64.zip` | Not signed yet. |
 | Linux (x86_64) | `traceflare-<version>-linux-x86_64.tar.gz` | Needs glibc 2.39 or newer. |
 
-Every release is marked as a pre-release.
-
 - **macOS:** open the DMG with a double-click and drag TraceFlare to Applications. The app is signed with a
   Developer ID and notarized by Apple, so it opens without the unidentified-developer warning (macOS
   may still show its one-time "downloaded from the Internet" prompt).

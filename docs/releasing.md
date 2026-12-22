@@ -13,14 +13,15 @@ It builds the app for macOS, Windows and Linux and attaches the files to a GitHu
 The workflow has two ways to start:
 
 - **Push a tag `vX.Y.Z`.** The tag must equal the Cargo workspace version (`v0.1.0` for version
-  `0.1.0`). The workflow builds everything, then creates a draft release marked as a pre-release.
+  `0.1.0`). The workflow builds everything, then creates a draft release.
   It never publishes: you review the draft and publish it yourself.
 - **Run it by hand** (Actions tab, Release, Run workflow, or `gh workflow run Release --ref master`).
   This is a dry run: it builds, signs and notarizes everything and uploads the files as workflow
   artifacts, but it never creates a release. A manual run works only once the workflow file is on
   the default branch.
 
-Every release the workflow creates is marked as a pre-release.
+Published releases are full releases, so GitHub shows the newest one as "Latest" on the repository
+page. To publish a test build without that, tick "Set as a pre-release" on the draft first.
 
 ## Cut a release
 

@@ -1,6 +1,6 @@
 name: Release
 
-# A pushed v* tag builds all platforms and creates a draft pre-release. A manual run (workflow_dispatch)
+# A pushed v* tag builds all platforms and creates a draft release. A manual run (workflow_dispatch)
 # does the same builds, signing and notarization and uploads workflow artifacts, but never releases.
 # No pull_request trigger: this workflow handles signing secrets.
 on:
@@ -276,7 +276,7 @@ jobs:
           [ "$count" -eq 3 ] || { echo "::error::expected exactly 3 files, found $count"; exit 1; }
           sha256sum "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
-      - name: Create the draft pre-release
+      - name: Create the draft release
         working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -284,7 +284,7 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           # No --clobber: this fails if a release for the tag already exists.
-          gh release create "$TAG_NAME" --draft --prerelease --verify-tag --generate-notes \
+          gh release create "$TAG_NAME" --draft --verify-tag --generate-notes \
             "traceflare-$VERSION-macos-universal.dmg" \
             "traceflare-$VERSION-windows-x86_64.zip" \
             "traceflare-$VERSION-linux-x86_64.tar.gz" \

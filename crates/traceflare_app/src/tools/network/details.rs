@@ -11,7 +11,7 @@ use crate::nav::{Location, Page, Selection, Tool};
 use crate::settings::settings;
 use crate::tools::OpenLocation;
 use crate::tools::details_scroll::{
-    HeadingAction, Lines, ScrollIds, ScrollState, Section, action_button, details_scroll,
+    HeadingAction, ScrollIds, ScrollState, Section, action_button, details_scroll,
 };
 use crate::tools::related::{Kind, RelatedState, link};
 use gpui_kit::component::Sizable as _;
@@ -150,6 +150,15 @@ struct Load {
     _timeout: Task<()>,
 }
 
+/// A body section's state as drawn, with its preview once one is ready.
+#[derive(Clone)]
+struct Shown {
+    state: BodyState,
+    preview: Option<Arc<Rendered>>,
+    /// An earlier state, kept on screen while the current body's preview renders.
+    stale: bool,
+}
+
 /// The details pane's state.
 pub(super) struct DetailsState {
     pub(super) open: bool,
@@ -158,6 +167,10 @@ pub(super) struct DetailsState {
     cache: HashMap<BodyKey, Slot>,
     /// The cache keys the last draw wanted; the rest are dropped.
     wanted: Vec<BodyKey>,
+    /// What each body section of the shown request last drew: a body too large to copy, or a
+    /// captured body with its preview. While a newly captured body's preview renders, the
+    /// section keeps drawing this whole, so it never shrinks to a skeleton and back.
+    last_shown: HashMap<(EntryId, BodyKind), Shown>,
     pending: HashMap<(EntryId, BodyKind), Delayed>,
     loads: HashMap<(EntryId, BodyKind), Load>,
     shown: Option<EntryId>,
@@ -175,9 +188,11 @@ impl DetailsState {
                 scroll: "net-details-scroll",
                 section: "net-section",
                 heading: "net-sec",
+                pinned: "net-pinned",
             }),
             cache: HashMap::new(),
             wanted: Vec::new(),
+            last_shown: HashMap::new(),
             pending: HashMap::new(),
             loads: HashMap::new(),
             shown: None,
@@ -429,6 +444,7 @@ impl NetworkView {
             self.details.session = snap.session;
             self.details.loads.clear();
             self.details.pending.clear();
+            self.details.last_shown.clear();
             self.details.shown = None;
             cx.notify();
         }
@@ -589,6 +605,7 @@ impl NetworkView {
         let Some(rec) = rec else {
             self.details.wanted.clear();
             self.details.cache.clear();
+            self.details.last_shown.clear();
             return shell
                 .p(space::S12)
                 .child(
@@ -600,6 +617,7 @@ impl NetworkView {
         };
         if self.details.shown != Some(rec.id) {
             self.details.shown = Some(rec.id);
+            self.details.last_shown.clear();
             self.details.scroll.reset();
         }
         // Waits for bodies that are no longer pending end with them.
@@ -850,7 +868,9 @@ impl NetworkView {
                 .child(text)
                 .into_any_element()
         };
-        match rec.body(kind) {
+        let shown = self.shown_body(rec, kind, cx);
+        let stale = shown.stale;
+        match &shown.state {
             BodyState::NotCaptured => message("empty", "No body.".to_string()),
             BodyState::Pending => {
                 let show = self.pending_skeleton(rec.id, kind, cx);
@@ -875,7 +895,7 @@ impl NetworkView {
                         format_bytes(*len)
                     ),
                 ))
-                .child(self.load_button(rec.id, kind, connected, Some(*len), cx))
+                .child(self.load_button(rec.id, kind, connected, Some(*len), stale, cx))
                 .into_any_element(),
             BodyState::Evicted { .. } => {
                 let budget = settings(cx).body_budget_mib;
@@ -885,9 +905,43 @@ impl NetworkView {
                 )
             }
             BodyState::Unavailable { reason } => message("unavailable", reason.clone()),
-            BodyState::Captured(body) => {
-                let body = body.clone();
-                self.captured_body(rec, kind, &body, connected, cx)
+            BodyState::Captured(body) => self.captured_body(rec, kind, body, &shown, connected, cx),
+        }
+    }
+
+    /// The state of body `kind` to draw and its preview: while a newly captured body's preview
+    /// renders, the state drawn before it.
+    fn shown_body(&mut self, rec: &HttpRecord, kind: BodyKind, cx: &mut Context<Self>) -> Shown {
+        let state = rec.body(kind).clone();
+        let at = (rec.id, kind);
+        let preview = match &state {
+            BodyState::Captured(body) => self.rendered(rec, kind, body, cx),
+            _ => None,
+        };
+        let shown = Shown {
+            state,
+            preview,
+            stale: false,
+        };
+        match &shown.state {
+            BodyState::Captured(body) if shown.preview.is_none() => {
+                match self.details.last_shown.get(&at) {
+                    Some(before) => Shown {
+                        stale: !matches!(&before.state,
+                            BodyState::Captured(b) if Arc::ptr_eq(&b.bytes, &body.bytes)),
+                        ..before.clone()
+                    },
+                    None => shown,
+                }
+            }
+            BodyState::Captured(_) | BodyState::TooLarge { .. } => {
+                self.details.last_shown.insert(at, shown.clone());
+                shown
+            }
+            // A body that is gone or failed shows that, never an earlier one.
+            _ => {
+                self.details.last_shown.remove(&at);
+                shown
             }
         }
     }
@@ -897,6 +951,7 @@ impl NetworkView {
         rec: &Arc<HttpRecord>,
         kind: BodyKind,
         body: &Body,
+        shown: &Shown,
         connected: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -917,7 +972,14 @@ impl NetworkView {
                     .text_color(Hsla::from(t.text_muted))
                     .child(text),
             );
-            col = col.child(self.load_button(rec.id, kind, connected, Some(body.full_len), cx));
+            col = col.child(self.load_button(
+                rec.id,
+                kind,
+                connected,
+                Some(body.full_len),
+                shown.stale,
+                cx,
+            ));
         }
         let skeleton = match self.details.cache.get(&BodyKey {
             id: rec.id,
@@ -932,7 +994,7 @@ impl NetworkView {
             Some(Slot::Rendering { skeleton, .. }) => *skeleton,
             _ => false,
         };
-        let Some(rendered) = self.rendered(rec, kind, body, cx) else {
+        let Some(rendered) = shown.preview.clone() else {
             return col
                 .child(div().h(row::LOG).children(skeleton.then(|| {
                     div()
@@ -980,8 +1042,13 @@ impl NetworkView {
         }
         let lines = rendered.lines.clone();
         let colour = Hsla::from(t.text);
-        let list = Lines::new(
+        let section = match kind {
+            BodyKind::Request => "request-body",
+            BodyKind::Response => "response-body",
+        };
+        let list = self.details.scroll.lines(
             sid(format!("{pre}-lines")),
+            section,
             count,
             cx.processor(move |_, range: Range<usize>, _w, _cx| {
                 range
@@ -1010,6 +1077,8 @@ impl NetworkView {
         kind: BodyKind,
         connected: bool,
         full_len: Option<u64>,
+        // The body already loaded and its preview is rendering: the button waits, untouchable.
+        stale: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = *cx.tokens();
@@ -1025,15 +1094,19 @@ impl NetworkView {
         let hint = load_full_hint(connected)
             .map(str::to_string)
             .or_else(|| load_full_too_big_hint(full_len));
-        if let Some(hint) = hint {
-            button = button
-                .opacity(alpha::DISABLED)
-                .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx));
-        } else {
-            button =
-                button.on_click(cx.listener(move |this, _, _, cx| this.load_full(id, kind, cx)));
+        match hint {
+            _ if stale => {}
+            Some(hint) => {
+                button = button
+                    .opacity(alpha::DISABLED)
+                    .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx));
+            }
+            None => {
+                button = button
+                    .on_click(cx.listener(move |this, _, _, cx| this.load_full(id, kind, cx)));
+            }
         }
-        if waiting.is_some_and(|l| l.spinner) {
+        if stale || waiting.is_some_and(|l| l.spinner) {
             button = button.child(
                 div()
                     .id(sid(format!("{button_id}-spinner")))

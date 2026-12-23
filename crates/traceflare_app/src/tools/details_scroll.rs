@@ -3,13 +3,18 @@
 //! No section scrolls on its own. A long body is a [`Lines`] element as tall as all its rows,
 //! which builds only the rows the scroll area shows, so a wheel step moves every section and
 //! every line together.
+//!
+//! A copy of the heading of the section at the top edge stays pinned there. When content above
+//! the edge changes height, or a section is toggled, the offset moves in the same frame so what
+//! the user was looking at stays in place.
 
 use gpui_kit::{
-    AnyElement, App, AvailableSpace, Bounds, Context, Element, ElementId, GlobalElementId, Hsla,
-    InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, ParentElement as _, Pixels,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Style, Styled as _,
-    TestSupportExt as _, Window, div, point, relative, size,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Context, Div, Element, ElementId,
+    GlobalElementId, Hsla, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId,
+    ParentElement as _, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement as _, Style,
+    Styled as _, TestSupportExt as _, Window, div, point, relative, size,
 };
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
@@ -31,6 +36,8 @@ pub(crate) struct ScrollIds {
     pub section: &'static str,
     /// Prefix of each section's heading toggle: `{heading}-{key}`.
     pub heading: &'static str,
+    /// The pinned heading: `{pinned}`, with `{pinned}-toggle` and `{pinned}-action` inside.
+    pub pinned: &'static str,
 }
 
 /// One pane's scroll area: where it is scrolled to and which sections are collapsed.
@@ -39,6 +46,120 @@ pub(crate) struct ScrollState {
     handle: ScrollHandle,
     /// Kept across selections, so a section the user closed stays closed.
     collapsed: HashSet<&'static str>,
+    /// Written by the elements while they lay out and prepaint, read by the next prepaint and by
+    /// the toggles.
+    frame: Rc<RefCell<Frame>>,
+}
+
+/// What the scroll area's elements saw in the last frame.
+#[derive(Default)]
+struct Frame {
+    /// This frame's sections, in order.
+    sections: Vec<(&'static str, LayoutId)>,
+    /// This frame's `Lines`, by section.
+    lines: Vec<(&'static str, LayoutId, usize)>,
+    /// Where the sections were at the last prepaint.
+    geometry: Vec<SectionBox>,
+    /// An offset asked for since the last prepaint.
+    pending: Option<Target>,
+    /// The section the pinned heading showed, its y below the top edge, and its height.
+    pinned: Option<(&'static str, Pixels, Pixels)>,
+}
+
+/// A section's place in the scrolled content, where 0 is the top of the first section.
+#[derive(Clone, Copy, PartialEq)]
+struct SectionBox {
+    key: &'static str,
+    top: Pixels,
+    height: Pixels,
+    /// The top of the section's `Lines` and how many rows it has.
+    lines: Option<(Pixels, usize)>,
+}
+
+/// What is at the top edge, so it can stay there while the content above it changes height.
+#[derive(Clone, Copy)]
+enum Anchor {
+    Start,
+    /// The edge is `px` below the section's top; above it when the section's heading is the
+    /// next one, pushing the pinned copy.
+    Section {
+        key: &'static str,
+        px: Pixels,
+    },
+    /// The edge is `px` below the top of row `line` of the section's `Lines`.
+    Line {
+        key: &'static str,
+        line: usize,
+        px: Pixels,
+    },
+}
+
+/// An offset asked for by the pane or a toggle, applied at the next prepaint.
+#[derive(Clone, Copy)]
+enum Target {
+    Top,
+    /// The heading of `key` stays `at` below the top edge.
+    Keep {
+        key: &'static str,
+        at: Pixels,
+    },
+}
+
+impl Anchor {
+    /// The anchor of the top edge `edge` in `boxes`, with `pinned` the height of the pinned
+    /// copy if one showed.
+    fn at(boxes: &[SectionBox], edge: Pixels, pinned: Option<Pixels>) -> Self {
+        let Some(k) = boxes
+            .iter()
+            .rposition(|b| b.top <= edge)
+            .filter(|_| edge > Pixels::ZERO)
+        else {
+            return Anchor::Start;
+        };
+        let b = &boxes[k];
+        if let Some((top, count)) = b.lines {
+            let into = (edge - top).to_f64();
+            let line = (into / row::LOG.to_f64()).floor();
+            if into >= 0. && (line as usize) < count {
+                return Anchor::Line {
+                    key: b.key,
+                    line: line as usize,
+                    px: Pixels::from(into - line * row::LOG.to_f64()),
+                };
+            }
+        }
+        // The next heading is in view right under the edge, so it, not the end of the section
+        // above it, is what the user sees there.
+        let next = boxes
+            .get(k + 1)
+            .filter(|n| pinned.is_some_and(|h| n.top - edge < h));
+        let b = next.unwrap_or(b);
+        Anchor::Section {
+            key: b.key,
+            px: edge - b.top,
+        }
+    }
+
+    /// The top edge that puts this anchor back where it was, in `boxes`.
+    fn edge(self, boxes: &[SectionBox]) -> Pixels {
+        let find = |key| boxes.iter().find(|b| b.key == key);
+        match self {
+            Anchor::Start => Pixels::ZERO,
+            Anchor::Section { key, px: at } => {
+                find(key).map_or(Pixels::ZERO, |b| b.top + at.min(b.height))
+            }
+            Anchor::Line { key, line, px: at } => {
+                find(key).map_or(Pixels::ZERO, |b| match b.lines {
+                    Some((top, count)) if count > 0 => {
+                        let line = line.min(count - 1) as f64;
+                        Pixels::from(top.to_f64() + line * row::LOG.to_f64()) + at
+                    }
+                    // Its rows are gone: show its heading.
+                    _ => b.top,
+                })
+            }
+        }
+    }
 }
 
 impl ScrollState {
@@ -47,6 +168,7 @@ impl ScrollState {
             ids,
             handle: ScrollHandle::new(),
             collapsed: HashSet::new(),
+            frame: Rc::default(),
         }
     }
 
@@ -56,12 +178,44 @@ impl ScrollState {
 
     /// Back to the top, for another record or session.
     pub fn reset(&mut self) {
-        self.handle.set_offset(point(Pixels::ZERO, Pixels::ZERO));
+        self.frame.borrow_mut().pending = Some(Target::Top);
     }
 
-    fn toggle(&mut self, key: &'static str) {
+    /// `count` rows of `row::LOG` for section `key`; `build` makes the rows of a range, as
+    /// `cx.processor` gives it.
+    pub fn lines(
+        &self,
+        id: impl Into<ElementId>,
+        key: &'static str,
+        count: usize,
+        build: impl Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static,
+    ) -> Lines {
+        Lines {
+            id: id.into(),
+            key,
+            count,
+            build: Box::new(build),
+            frame: self.frame.clone(),
+        }
+    }
+
+    /// Collapses or expands `key`, keeping its heading where it is on screen: the pinned copy's
+    /// place when the click came from there, else the heading's own.
+    fn toggle(&mut self, key: &'static str, slot: Slot) {
         if !self.collapsed.remove(key) {
             self.collapsed.insert(key);
+        }
+        let mut frame = self.frame.borrow_mut();
+        let at = match (slot, frame.pinned) {
+            (Slot::Pinned, Some((pinned, y, _))) if pinned == key => Some(y),
+            _ => frame
+                .geometry
+                .iter()
+                .find(|b| b.key == key)
+                .map(|b| b.top + self.handle.offset().y),
+        };
+        if let Some(at) = at {
+            frame.pending = Some(Target::Keep { key, at });
         }
     }
 }
@@ -101,7 +255,75 @@ pub(crate) struct HeadingAction<V> {
     pub run: Run<V>,
 }
 
-/// The scroll area: every section, heading then content, in one scrolling column.
+impl<V> Clone for HeadingAction<V> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            label: self.label,
+            run: self.run.clone(),
+        }
+    }
+}
+
+/// Where a heading row is drawn.
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    InFlow,
+    Pinned,
+}
+
+/// A section's heading row: chevron and title, then its action. The same in the flow and pinned.
+fn heading<V: 'static>(
+    state: fn(&mut V) -> &mut ScrollState,
+    ids: ScrollIds,
+    (key, title): (&'static str, &'static str),
+    collapsed: bool,
+    action: Option<HeadingAction<V>>,
+    slot: Slot,
+    cx: &mut Context<V>,
+) -> Div {
+    let t = *cx.tokens();
+    let (toggle_id, action_id) = match slot {
+        Slot::InFlow => (SharedString::from(format!("{}-{key}", ids.heading)), None),
+        Slot::Pinned => (
+            SharedString::from(format!("{}-toggle", ids.pinned)),
+            Some(SharedString::from(format!("{}-action", ids.pinned))),
+        ),
+    };
+    let toggle = div()
+        .id(toggle_id)
+        .test_support()
+        .aria_label(title)
+        .flex_1()
+        .flex()
+        .items_center()
+        .gap(space::S6)
+        .cursor_pointer()
+        .text_size(font::LABEL)
+        .font_weight(font::SEMIBOLD)
+        .text_color(Hsla::from(t.text_muted))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            state(this).toggle(key, slot);
+            cx.notify();
+        }))
+        .child(if collapsed { "\u{25b8}" } else { "\u{25be}" })
+        .child(title);
+    let action = action.map(|HeadingAction { id, label, run }| {
+        let id = action_id.map_or_else(|| ElementId::from(id), ElementId::from);
+        action_button(id, label, &t).on_click(cx.listener(move |this, _, _, cx| run(this, cx)))
+    });
+    div()
+        .flex()
+        .items_center()
+        .gap(space::S8)
+        .px(space::S12)
+        .py(space::S8)
+        .child(toggle)
+        .children(action)
+}
+
+/// The scroll area: every section, heading then content, in one scrolling column, and over it
+/// the heading of the section at the top edge once its own has scrolled away.
 pub(crate) fn details_scroll<V: 'static>(
     this: &mut V,
     state: fn(&mut V) -> &mut ScrollState,
@@ -110,6 +332,7 @@ pub(crate) fn details_scroll<V: 'static>(
 ) -> AnyElement {
     let t = *cx.tokens();
     let ids = state(this).ids;
+    let frame = state(this).frame.clone();
     let mut column = div()
         .id(ids.scroll)
         .test_support()
@@ -119,6 +342,7 @@ pub(crate) fn details_scroll<V: 'static>(
         .flex_col()
         .overflow_y_scroll()
         .track_scroll(&state(this).handle);
+    let mut headings = Vec::with_capacity(sections.len());
     for Section {
         key,
         title,
@@ -127,39 +351,22 @@ pub(crate) fn details_scroll<V: 'static>(
     } in sections
     {
         let collapsed = state(this).is_collapsed(key);
-        let toggle = div()
-            .id(SharedString::from(format!("{}-{key}", ids.heading)))
-            .test_support()
-            .aria_label(title)
-            .flex_1()
-            .flex()
-            .items_center()
-            .gap(space::S6)
-            .cursor_pointer()
-            .text_size(font::LABEL)
-            .font_weight(font::SEMIBOLD)
-            .text_color(Hsla::from(t.text_muted))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                state(this).toggle(key);
-                cx.notify();
-            }))
-            .child(if collapsed { "\u{25b8}" } else { "\u{25be}" })
-            .child(title);
-        let action = action.map(|HeadingAction { id, label, run }| {
-            action_button(id, label, &t).on_click(cx.listener(move |this, _, _, cx| run(this, cx)))
-        });
-        let heading = div()
-            .flex()
-            .items_center()
-            .gap(space::S8)
-            .px(space::S12)
-            .py(space::S8)
-            .child(toggle)
-            .children(action);
+        let row = heading(
+            state,
+            ids,
+            (key, title),
+            collapsed,
+            action.clone(),
+            Slot::InFlow,
+            cx,
+        );
+        headings.push((key, title, action));
         let content =
             (!collapsed).then(|| div().px(space::S12).pb(space::S8).child(content(this, cx)));
-        column = column.child(
-            div()
+        column = column.child(Probe {
+            key,
+            frame: frame.clone(),
+            child: div()
                 .id(SharedString::from(format!("{}-{key}", ids.section)))
                 .test_support()
                 .flex()
@@ -167,16 +374,264 @@ pub(crate) fn details_scroll<V: 'static>(
                 .flex_none()
                 .border_b(layout::BORDER)
                 .border_color(Hsla::from(t.border))
-                .child(heading)
-                .children(content),
-        );
+                .child(row)
+                .children(content)
+                .into_any_element(),
+        });
     }
-    column.into_any_element()
+    let pinned = cx.processor(move |this: &mut V, key: &'static str, _, cx| {
+        let Some((key, title, action)) = headings.iter().find(|h| h.0 == key).cloned() else {
+            return div().into_any_element();
+        };
+        let collapsed = state(this).is_collapsed(key);
+        let t = *cx.tokens();
+        heading(
+            state,
+            ids,
+            (key, title),
+            collapsed,
+            action,
+            Slot::Pinned,
+            cx,
+        )
+        .id(ids.pinned)
+        .test_support()
+        .w_full()
+        .bg(Hsla::from(t.surface))
+        .border_b(layout::BORDER)
+        .border_color(Hsla::from(t.border))
+        // The wheel still scrolls the area under it; clicks and hover stop here.
+        .block_mouse_except_scroll()
+        .into_any_element()
+    });
+    DetailsScroll {
+        column: column.into_any_element(),
+        handle: state(this).handle.clone(),
+        frame,
+        pinned: Box::new(pinned),
+    }
+    .into_any_element()
+}
+
+type BuildPinned = Box<dyn Fn(&'static str, &mut Window, &mut App) -> AnyElement>;
+
+/// The scrolling column and the pinned heading over it. It sets the column's offset before the
+/// column prepaints, so content that changes height, a toggle and the pinned heading all show
+/// their result in the frame that causes them.
+struct DetailsScroll {
+    column: AnyElement,
+    handle: ScrollHandle,
+    frame: Rc<RefCell<Frame>>,
+    pinned: BuildPinned,
+}
+
+impl IntoElement for DetailsScroll {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl DetailsScroll {
+    /// The sections laid out this frame, in content space.
+    fn boxes(&self, area: Bounds<Pixels>, window: &mut Window) -> Vec<SectionBox> {
+        let frame = self.frame.borrow();
+        frame
+            .sections
+            .iter()
+            .map(|&(key, id)| {
+                let b = window.layout_bounds(id);
+                let lines = frame
+                    .lines
+                    .iter()
+                    .find(|l| l.0 == key)
+                    .map(|&(_, id, count)| (window.layout_bounds(id).top() - area.top(), count));
+                SectionBox {
+                    key,
+                    top: b.top() - area.top(),
+                    height: b.size.height,
+                    lines,
+                }
+            })
+            .collect()
+    }
+}
+
+impl Element for DetailsScroll {
+    type RequestLayoutState = ();
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        {
+            let mut frame = self.frame.borrow_mut();
+            frame.sections.clear();
+            frame.lines.clear();
+        }
+        (self.column.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        area: Bounds<Pixels>,
+        _request_layout: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let boxes = self.boxes(area, window);
+        {
+            let mut frame = self.frame.borrow_mut();
+            let offset = self.handle.offset();
+            let anchor =
+                |frame: &Frame| Anchor::at(&frame.geometry, -offset.y, frame.pinned.map(|p| p.2));
+            let edge = match frame.pending.take() {
+                Some(Target::Top) => Some(Pixels::ZERO),
+                Some(Target::Keep { key, at }) => boxes
+                    .iter()
+                    .find(|b| b.key == key)
+                    .map(|b| b.top - at)
+                    .or_else(|| Some(anchor(&frame).edge(&boxes))),
+                // A wheel step leaves the boxes as they were and the offset to GPUI.
+                None if boxes != frame.geometry => Some(anchor(&frame).edge(&boxes)),
+                None => None,
+            };
+            if let Some(edge) = edge {
+                // The column clamps it to its range when it prepaints.
+                self.handle.set_offset(point(offset.x, -edge));
+            }
+            frame.geometry = boxes;
+        }
+        self.column.prepaint(window, cx);
+
+        let mut frame = self.frame.borrow_mut();
+        let edge = -self.handle.offset().y;
+        let shown = frame.geometry.iter().rposition(|b| b.top <= edge);
+        // Pinned only once the section's own heading has started to leave the top edge.
+        let Some(k) = shown.filter(|&k| frame.geometry[k].top < edge) else {
+            frame.pinned = None;
+            return None;
+        };
+        let key = frame.geometry[k].key;
+        let next = frame.geometry.get(k + 1).map(|b| b.top - edge);
+        drop(frame);
+        let mut pinned = (self.pinned)(key, window, cx);
+        let space = size(
+            AvailableSpace::Definite(area.size.width),
+            AvailableSpace::MinContent,
+        );
+        let height = pinned.layout_as_root(space, window, cx).height;
+        // The next heading pushes it up, so the two never overlap.
+        let y = next.map_or(Pixels::ZERO, |next| (next - height).min(Pixels::ZERO));
+        window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+            pinned.prepaint_at(point(area.left(), area.top() + y), window, cx);
+        });
+        self.frame.borrow_mut().pinned = Some((key, y, height));
+        Some(pinned)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        area: Bounds<Pixels>,
+        _request_layout: &mut (),
+        pinned: &mut Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.column.paint(window, cx);
+        if let Some(pinned) = pinned {
+            window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+                pinned.paint(window, cx)
+            });
+        }
+    }
+}
+
+/// A section's box, passed through as it is; it notes its layout for the scroll area.
+struct Probe {
+    key: &'static str,
+    frame: Rc<RefCell<Frame>>,
+    child: AnyElement,
+}
+
+impl IntoElement for Probe {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Probe {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout = self.child.request_layout(window, cx);
+        self.frame.borrow_mut().sections.push((self.key, layout));
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut (),
+        _prepaint: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
 }
 
 /// A small button for a section's heading or content.
 pub(crate) fn action_button(
-    id: &'static str,
+    id: impl Into<ElementId>,
     label: &'static str,
     t: &Palette,
 ) -> impl IntoElement + gpui_kit::StatefulInteractiveElement + gpui_kit::Styled + gpui_kit::ParentElement
@@ -201,23 +656,11 @@ type BuildRows = Box<dyn Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyEleme
 /// Rows of one fixed height, built only where the scroll area shows them.
 pub(crate) struct Lines {
     id: ElementId,
+    /// The section the rows belong to, so the scroll area can keep a row at its top edge.
+    key: &'static str,
     count: usize,
     build: BuildRows,
-}
-
-impl Lines {
-    /// `count` rows of `row::LOG`; `build` makes the rows of a range, as `cx.processor` gives it.
-    pub fn new(
-        id: impl Into<ElementId>,
-        count: usize,
-        build: impl Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            count,
-            build: Box::new(build),
-        }
-    }
+    frame: Rc<RefCell<Frame>>,
 }
 
 impl IntoElement for Lines {
@@ -251,7 +694,12 @@ impl Element for Lines {
         style.size.width = relative(1.).into();
         style.size.height = (row::LOG * self.count as f32).into();
         style.flex_shrink = 0.;
-        (window.request_layout(style, [], cx), ())
+        let layout = window.request_layout(style, [], cx);
+        self.frame
+            .borrow_mut()
+            .lines
+            .push((self.key, layout, self.count));
+        (layout, ())
     }
 
     fn prepaint(

@@ -267,14 +267,18 @@ the offset:
 
 - If `pending` is set, use it and clear it. `Top` gives 0. `Keep` gives `box(key).top - at`. `Reveal` moves the heading
   up to the edge, or down so that its bottom is at the area's bottom.
-- Otherwise, if the boxes differ from last frame's `geometry`, resolve the anchor. `Start` stays 0 (R15 at offset 0).
-  `Section` gives `top + min(px, height - 1)`. `Line` gives `lines_top + row::LOG * min(line, count - 1) + px`. If the
-  anchored section is gone, use `Top`.
+- Otherwise, if the boxes differ from last frame's `geometry`, take the anchor of the current offset in last frame's
+  boxes and resolve it in the new ones. A wheel step in the same frame is kept that way. The anchor is a `Line` when the
+  edge is inside a `Lines`. Otherwise, when the next section's heading starts less than the pinned copy's height below
+  the edge (it is pushing the copy), it is a `Section` on that next section, with a negative `px`: what the user sees
+  under the edge is that heading, not the end of the section above it. Otherwise it is a `Section` on the section in
+  view. `Start` stays 0 (R15 at offset 0). `Section` gives `top + min(px, height)`. `Line` gives
+  `lines_top + row::LOG * min(line, count - 1) + px`, or the section's top when its rows are gone. If the anchored
+  section is gone, use `Top`.
 - Otherwise do nothing. A wheel frame leaves the offset to GPUI, so rounding never compounds into drift.
 
 The offset is written with `handle.set_offset` (source: `div.rs:4461-4464`), and the `div` clamps it in the same prepaint
-(source: `div.rs:2531-2540`). After step (3), the anchor is recomputed from the clamped offset and the new boxes are
-stored.
+(source: `div.rs:2531-2540`). After step (3), the new boxes and the pinned copy's place and height are stored.
 
 How each case maps:
 
@@ -285,14 +289,18 @@ How each case maps:
   clamp applies when the range is too short.
 - **Content arriving above the edge (R15).** Headers, timing, an Error section or Related filling in change the boxes,
   so the anchor is resolved and the section at the edge keeps its place. A resize that rewraps headers takes the same
-  path.
+  path. Inside a long headers section, the first visible header row is not kept when the divider narrows the pane and
+  the rows rewrap: the section keeps its distance to the edge instead, which the user accepted.
 - **Load full body (R16).** The new body is a new cache key (source: `BodyKey::bytes`, `network/details.rs:120-127`).
-  Until its preview is ready, the pane keeps drawing the last ready preview of the same `(id, kind)`. A new
-  `last_shown: HashMap<(EntryId, BodyKind), Arc<Rendered>>` holds it, outside the `retain(wanted)` sweep (source:
-  `network/details.rs:776-779`), and clears it on a selection or session change. So the lines never collapse into a
-  one-row skeleton while the preview renders. When the new preview arrives, a `Line` anchor keeps its index, clamped to
-  the new count. A `Section` anchor keeps the heading where it was. A body that was `TooLarge` has no lines yet, so its
-  anchor is a `Section` anchor and its heading stays.
+  Until its preview is ready, the body's section keeps drawing what it drew last, whole: the `TooLarge` message, or the
+  "Showing the first" notice, the button and the old lines. A `last_shown: HashMap<(EntryId, BodyKind), Shown>` holds
+  that state and its preview, outside the `retain(wanted)` sweep (source: `network/details.rs:776-779`), and clears it on
+  a selection or session change. So the section never shrinks to a skeleton or loses its notice before the new lines
+  land, the offset is never clamped on the way, and the notice and button never disagree with the lines on screen. The
+  kept button shows the spinner and takes no click, so it starts no second load. A body that is gone or failed
+  (`Evicted`, `Unavailable`, `NotCaptured`) shows that at once, never the earlier content. When the new preview
+  arrives, a `Line` anchor keeps its index, clamped to the new count, and a `Section` anchor keeps the heading where it
+  was. The same state also covers expanding a collapsed body, whose cached preview was dropped.
 - **A new selection (R14).** Network calls `reset()` where it already sees `shown != Some(rec.id)` (source:
   `network/details.rs:613-619`). Logs calls it where it rebuilds the line index for a new `(session, id)` (source:
   `logs/details.rs:257-262`). The collapsed set stays (R6).

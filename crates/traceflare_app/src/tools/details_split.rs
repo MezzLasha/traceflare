@@ -14,24 +14,13 @@ use gpui_kit::component::resizable::{
 };
 use gpui_kit::{
     AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Styled as _,
+    InteractiveElement as _, IntoElement, KeystrokeEvent, ParentElement as _, Pixels, Styled as _,
     Subscription, TestSupportExt as _, Window, canvas, div,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use traceflare_ui::tokens::{layout, motion};
-
-gpui_kit::actions!(details_split, [OverlayTab, OverlayTabPrev]);
-
-const COVERED_BODY: &str = "DetailsCoveredBody";
-
-pub(crate) fn overlay_tab_bindings() -> [KeyBinding; 2] {
-    [
-        KeyBinding::new("tab", OverlayTab, Some(COVERED_BODY)),
-        KeyBinding::new("shift-tab", OverlayTabPrev, Some(COVERED_BODY)),
-    ]
-}
 
 #[cfg(test)]
 thread_local! {
@@ -79,8 +68,12 @@ pub(crate) struct DetailsSplit {
     inset: Rc<Cell<Option<Pixels>>>,
     // gpui-base registers a weak handle. Give each layout its own focus scope so the overlay
     // registration cannot follow the pane into the split.
-    pane_focus: RefCell<Option<(Layout, FocusHandle)>>,
+    pane_focus: Rc<RefCell<Option<(Layout, FocusHandle)>>>,
+    /// Wraps the list while the overlay covers it. Never a tab stop itself.
+    covered: FocusHandle,
     overlay_end: FocusHandle,
+    /// Keeps Tab out of what the overlay covers, from wherever it starts.
+    _tab: Subscription,
     header_buttons: RefCell<HashMap<&'static str, FocusHandle>>,
 }
 
@@ -110,14 +103,29 @@ impl DetailsSplit {
                 }
             },
         );
+        let pane_focus = Rc::new(RefCell::new(None));
+        let covered = cx.focus_handle().tab_stop(false);
+        let overlay_end = cx.focus_handle().tab_index(isize::MAX).tab_stop(false);
+        let _tab = {
+            let (pane_focus, covered, end) =
+                (pane_focus.clone(), covered.clone(), overlay_end.clone());
+            let own_window = window.window_handle();
+            cx.intercept_keystrokes(move |event, window, cx| {
+                if window.window_handle() == own_window {
+                    skip_covered(event, &pane_focus, &covered, &end, window, cx);
+                }
+            })
+        };
         Self {
             ids,
             floor,
             state,
             _clamp,
             inset: Rc::new(Cell::new(None)),
-            pane_focus: RefCell::new(None),
-            overlay_end: cx.focus_handle().tab_index(isize::MAX).tab_stop(false),
+            pane_focus,
+            covered,
+            overlay_end,
+            _tab,
             header_buttons: RefCell::default(),
         }
     }
@@ -222,25 +230,9 @@ impl DetailsSplit {
                             .child(div().size_full().track_focus(focus).child(pane)),
                     ),
             ),
-            Some((pane, (Layout::Overlay, focus))) => {
-                let start = focus.clone();
-                let end = self.overlay_end.clone();
-                body.child(
-                    div()
-                        .size_full()
-                        .key_context(COVERED_BODY)
-                        .on_action(move |_: &OverlayTab, window, cx| {
-                            window.focus(&start, cx);
-                            window.focus_next(cx);
-                        })
-                        .on_action(move |_: &OverlayTabPrev, window, cx| {
-                            window.focus(&end, cx);
-                            window.focus_prev(cx);
-                        })
-                        .child(list),
-                )
-                .child(self.overlay(pane, focus))
-            }
+            Some((pane, (Layout::Overlay, focus))) => body
+                .child(div().size_full().track_focus(&self.covered).child(list))
+                .child(self.overlay(pane, focus)),
         }
         .into_any_element()
     }
@@ -269,6 +261,60 @@ impl DetailsSplit {
                     el.opacity(progress)
                 },
             )
+    }
+}
+
+/// Tab and Shift-Tab while the overlay is on screen. The pane is a focus trap and the app root
+/// already confines Tab inside it; every other start is handled here. A start inside the
+/// covered list enters the pane at its first or last control. Any other start takes the normal
+/// order and steps past whatever the overlay covers.
+fn skip_covered(
+    event: &KeystrokeEvent,
+    pane_focus: &RefCell<Option<(Layout, FocusHandle)>>,
+    covered: &FocusHandle,
+    end: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let keystroke = &event.keystroke;
+    let m = &keystroke.modifiers;
+    if keystroke.key != "tab" || m.control || m.alt || m.platform || m.function {
+        return;
+    }
+    let Some(pane) = pane_focus
+        .borrow()
+        .as_ref()
+        .filter(|(layout, _)| *layout == Layout::Overlay)
+        .map(|(_, handle)| handle.clone())
+    else {
+        return;
+    };
+    // The end marker sits inside the overlay, so this holds only while the overlay is drawn.
+    if !pane.contains(end, window) || gpui_kit::base::active_focus_trap(window, cx).is_some() {
+        return;
+    }
+    cx.stop_propagation();
+    let step = |window: &mut Window, cx: &mut App| {
+        if m.shift {
+            window.focus_prev(cx)
+        } else {
+            window.focus_next(cx)
+        }
+    };
+    if covered.contains_focused(window, cx) {
+        window.focus(if m.shift { end } else { &pane }, cx);
+        step(window, cx);
+        return;
+    }
+    step(window, cx);
+    let mut visited = Vec::new();
+    while covered.contains_focused(window, cx) {
+        let focused = window.focused(cx);
+        if visited.contains(&focused) {
+            break;
+        }
+        visited.push(focused);
+        step(window, cx);
     }
 }
 
@@ -921,6 +967,75 @@ mod tests {
                     assert_eq!(landed, None, "{case:?}: {key} number {press} landed under the overlay");
                 }
             }
+        }
+    }
+
+    per_tool! {
+        fn tab_from_outside_the_list_never_lands_under_the_overlay(case, cx) {
+            let (shell, cx) = case.open(cx, case.narrow());
+            let covered = case.covered_handles(&shell, cx);
+            let root = shell.read_with(cx, |s, _| s.focus_handle());
+            let starts = ["window root", "first stop", "last stop", "search"];
+            for start in starts {
+                for key in ["tab", "shift-tab"] {
+                    cx.update(|window, cx| window.focus(&root, cx));
+                    match start {
+                        "first stop" => cx.simulate_keystrokes("tab"),
+                        "last stop" => cx.simulate_keystrokes("shift-tab"),
+                        "search" if !matches!(case, Case::Performance) => {
+                            press(cx, "cmd-f", "ctrl-f")
+                        }
+                        // The frames filter is under the overlay.
+                        "search" => continue,
+                        _ => {}
+                    }
+                    frame(cx);
+                    let mut reached = Vec::new();
+                    // Further than the whole ring of tab stops.
+                    for press in 0..60 {
+                        cx.simulate_keystrokes(key);
+                        cx.run_until_parked();
+                        frame(cx);
+                        let landed = cx.update(|window, _| {
+                            covered.iter().position(|h| h.is_focused(window))
+                        });
+                        assert_eq!(
+                            landed, None,
+                            "{case:?}: {key} number {press} from {start} landed under the overlay"
+                        );
+                        reached.extend(case.focused_control(cx));
+                    }
+                    for id in case.controls() {
+                        assert!(reached.contains(id), "{case:?}: {key} from {start} never reached {id}");
+                    }
+                }
+            }
+        }
+    }
+
+    per_tool! {
+        fn closing_the_overlay_or_widening_the_window_restores_the_tab_stops(case, cx) {
+            let (shell, cx) = case.show(cx, case.narrow());
+            let list = case.list_handle(&shell, cx);
+            let root = shell.read_with(cx, |s, _| s.focus_handle());
+            let reaches_list = |cx: &mut VisualTestContext| {
+                cx.update(|window, cx| window.focus(&root, cx));
+                (0..60).any(|_| {
+                    cx.simulate_keystrokes("tab");
+                    cx.run_until_parked();
+                    frame(cx);
+                    cx.update(|window, _| list.is_focused(window))
+                })
+            };
+            // The Logs list is never a tab stop, so the closed order is the reference.
+            let normally = reaches_list(cx);
+            case.open_details(&shell, cx);
+            assert!(!reaches_list(cx), "{case:?}: covered while the overlay is open");
+            click(cx, case.close());
+            assert_eq!(reaches_list(cx), normally, "{case:?}: after closing");
+            case.open_details(&shell, cx);
+            resize(cx, 1280.);
+            assert_eq!(reaches_list(cx), normally, "{case:?}: after widening");
         }
     }
 

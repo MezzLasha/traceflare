@@ -3157,8 +3157,14 @@ mod tests {
         assert!(present(cx, "net-overview-start"), "Network's is open");
         press(cx, "cmd-5", "ctrl-5");
         settle(cx);
-        assert!(present(cx, "logs-details"));
-        assert!(!present(cx, "details-time"), "Logs' is still collapsed");
+        // The way back clears the selection, and a pane without a record has no sections.
+        click(cx, "log-row-0");
+        settle(cx);
+        assert_eq!(
+            expanded(cx, "details-section-overview"),
+            Some(false),
+            "Logs' is still collapsed"
+        );
     }
 
     #[gpui_kit::test]

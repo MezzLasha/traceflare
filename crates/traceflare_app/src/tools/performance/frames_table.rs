@@ -284,6 +284,16 @@ impl TableDelegate for FramesTable {
         };
         cell.text_color(colour).child(text)
     }
+
+    /// Nothing after the last column. The default spacer would make the table scroll sideways
+    /// when the list is exactly as wide as its columns.
+    fn render_last_empty_col(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+    }
 }
 
 /// What the list tells the Performance page.
@@ -669,6 +679,12 @@ impl FramesList {
     #[cfg(test)]
     pub fn shares_rows_with_table(&self, cx: &App) -> bool {
         Arc::ptr_eq(&self.rows, &self.table.read(cx).delegate().rows)
+    }
+
+    /// How far the table can scroll sideways.
+    #[cfg(test)]
+    pub fn sideways_scroll_max(&self, cx: &App) -> gpui_kit::Pixels {
+        self.table.read(cx).horizontal_scroll_handle.max_offset().x
     }
 
     #[cfg(test)]

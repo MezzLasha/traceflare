@@ -129,7 +129,7 @@ By hand on macOS: with System Settings > Accessibility > Display > Reduce motion
 In `tools/details_split.rs` `mod tests`, each over the three tools:
 
 - `the_divider_stops_at_its_limits` (R3): drag far left, far right, far left again in windows 960, 1100, 1280, 1600 and
-  1800 wherever the tool is side by side (Network from 1280, Performance from 1100, Logs at all five). Pane 280 to 640,
+  1800 wherever the tool is side by side (Network and Performance from 1280, Logs at all five). Pane 280 to 640,
   list at or above its floor token, the pane's left edge where the drag stopped.
 - `the_remembered_width_is_never_inflated` (R4): far-left drag at 1400 (Network and Performance also at 1800), resize
   to Logs 960, Network 1128, Performance 1160, resize back. The pane returns to the width at the end of the drag.

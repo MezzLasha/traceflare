@@ -1451,7 +1451,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_frames_table_shows_every_column_at_its_floor(cx: &mut TestAppContext) {
         let case = Case::Performance;
-        let (_shell, cx) = case.open(cx, case.switch());
+        let (shell, cx) = case.open(cx, case.switch());
         let [list, pane, _] = split_bounds(case, cx);
         assert_eq!(pane.size.width, DETAILS_MIN);
         assert_eq!(list.size.width, FRAMES_LIST_MIN);
@@ -1462,6 +1462,14 @@ mod tests {
             last.right(),
             list.right()
         );
+        let sideways = shell.read_with(cx, |s, cx| {
+            s.performance_view()
+                .read(cx)
+                .list()
+                .read(cx)
+                .sideways_scroll_max(cx)
+        });
+        assert_eq!(sideways, px(0.), "the table still scrolls sideways");
     }
 
     /// A split with plain content, to read the width it stores.

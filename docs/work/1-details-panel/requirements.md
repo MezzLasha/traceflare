@@ -110,7 +110,7 @@ minimum window beside a 280 pane; Logs has no natural width). "Fits" means body 
    and body minus list floor; dragging right stops at 280. Pointer movement beyond a limit changes nothing, and the divider
    is exactly where it stopped.
    Check: drag far left, far right, left again, in windows 960, 1100, 1280, 1600, 1800, wherever the tool is side by side
-   (Network from 1280, Performance from 1100, Logs at all five).
+   (Network and Performance from 1280, Logs at all five).
 4. **No inflated width.** The width the app remembers is always 280 to 640. After a far drag and a window resize (down and
    back up) the pane is the width the user last set, clamped to what fits, never wider because of earlier drags.
    Check: far-left drag at 1400 (Network and Performance also at 1800), resize to the smallest side-by-side width (Logs 960,

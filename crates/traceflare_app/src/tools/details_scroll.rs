@@ -7,12 +7,17 @@
 //! A copy of the heading of the section at the top edge stays pinned there. When content above
 //! the edge changes height, or a section is toggled, the offset moves in the same frame so what
 //! the user was looking at stays in place.
+//!
+//! Each heading is a tab stop, and one the focus moves to is scrolled into view. A click on a
+//! heading takes no focus, so the list beside the pane keeps the keys.
 
+use crate::tools::details_split::DetailsSplit;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, Context, Div, Element, ElementId,
-    GlobalElementId, Hsla, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId,
-    ParentElement as _, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement as _, Style,
-    Styled as _, TestSupportExt as _, Window, div, point, relative, size,
+    FocusHandle, GlobalElementId, Hsla, InspectorElementId, InteractiveElement as _, IntoElement,
+    LayoutId, ParentElement as _, Pixels, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Style, Styled as _, TestSupportExt as _, Window, div, point,
+    relative, size, transparent_black,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -56,6 +61,8 @@ pub(crate) struct ScrollState {
 struct Frame {
     /// This frame's sections, in order.
     sections: Vec<(&'static str, LayoutId)>,
+    /// This frame's heading rows, by section.
+    headings: Vec<(&'static str, LayoutId)>,
     /// This frame's `Lines`, by section.
     lines: Vec<(&'static str, LayoutId, usize)>,
     /// Where the sections were at the last prepaint.
@@ -64,6 +71,8 @@ struct Frame {
     pending: Option<Target>,
     /// The section the pinned heading showed, its y below the top edge, and its height.
     pinned: Option<(&'static str, Pixels, Pixels)>,
+    /// The section whose heading had the focus at the last prepaint.
+    focused: Option<&'static str>,
 }
 
 /// A section's place in the scrolled content, where 0 is the top of the first section.
@@ -72,6 +81,8 @@ struct SectionBox {
     key: &'static str,
     top: Pixels,
     height: Pixels,
+    /// How tall its heading row is.
+    heading: Pixels,
     /// The top of the section's `Lines` and how many rows it has.
     lines: Option<(Pixels, usize)>,
 }
@@ -107,8 +118,8 @@ enum Target {
 
 impl Anchor {
     /// The anchor of the top edge `edge` in `boxes`, with `pinned` the height of the pinned
-    /// copy if one showed.
-    fn at(boxes: &[SectionBox], edge: Pixels, pinned: Option<Pixels>) -> Self {
+    /// copy if one showed. `now` are the sections of the frame the anchor is for.
+    fn at(boxes: &[SectionBox], now: &[SectionBox], edge: Pixels, pinned: Option<Pixels>) -> Self {
         let Some(k) = boxes
             .iter()
             .rposition(|b| b.top <= edge)
@@ -129,10 +140,11 @@ impl Anchor {
             }
         }
         // The next heading is in view right under the edge, so it, not the end of the section
-        // above it, is what the user sees there.
+        // above it, is what the user sees there. One that is going away cannot be kept.
         let next = boxes
             .get(k + 1)
-            .filter(|n| pinned.is_some_and(|h| n.top - edge < h));
+            .filter(|n| pinned.is_some_and(|h| n.top - edge <= h))
+            .filter(|n| now.iter().any(|b| b.key == n.key));
         let b = next.unwrap_or(b);
         Anchor::Section {
             key: b.key,
@@ -159,6 +171,19 @@ impl Anchor {
                 })
             }
         }
+    }
+}
+
+/// The top edge that shows the whole heading of `key` in an area `height` tall that is at
+/// `edge`; `None` when it shows already.
+fn reveal(boxes: &[SectionBox], key: &str, edge: Pixels, height: Pixels) -> Option<Pixels> {
+    let b = boxes.iter().find(|b| b.key == key)?;
+    let lowest = b.top + b.heading - height;
+    if b.top < edge {
+        // Above the edge, or under the pinned copy: at the edge it needs no copy.
+        Some(b.top)
+    } else {
+        (edge < lowest).then_some(lowest)
     }
 }
 
@@ -200,14 +225,15 @@ impl ScrollState {
     }
 
     /// Collapses or expands `key`, keeping its heading where it is on screen: the pinned copy's
-    /// place when the click came from there, else the heading's own.
-    fn toggle(&mut self, key: &'static str, slot: Slot) {
+    /// place while that shows it, else the heading's own.
+    fn toggle(&mut self, key: &'static str) {
         if !self.collapsed.remove(key) {
             self.collapsed.insert(key);
         }
         let mut frame = self.frame.borrow_mut();
-        let at = match (slot, frame.pinned) {
-            (Slot::Pinned, Some((pinned, y, _))) if pinned == key => Some(y),
+        let at = match frame.pinned {
+            // Enter on a focused heading under the copy acts on what the copy shows.
+            Some((pinned, y, _)) if pinned == key => Some(y),
             _ => frame
                 .geometry
                 .iter()
@@ -265,6 +291,25 @@ impl<V> Clone for HeadingAction<V> {
     }
 }
 
+/// What a section's heading row shows, in the flow and pinned.
+struct Head<V> {
+    key: &'static str,
+    title: &'static str,
+    focus: FocusHandle,
+    action: Option<HeadingAction<V>>,
+}
+
+impl<V> Clone for Head<V> {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key,
+            title: self.title,
+            focus: self.focus.clone(),
+            action: self.action.clone(),
+        }
+    }
+}
+
 /// Where a heading row is drawn.
 #[derive(Clone, Copy, PartialEq)]
 enum Slot {
@@ -276,13 +321,21 @@ enum Slot {
 fn heading<V: 'static>(
     state: fn(&mut V) -> &mut ScrollState,
     ids: ScrollIds,
-    (key, title): (&'static str, &'static str),
+    head: Head<V>,
     collapsed: bool,
-    action: Option<HeadingAction<V>>,
     slot: Slot,
+    window: &Window,
     cx: &mut Context<V>,
 ) -> Div {
     let t = *cx.tokens();
+    let Head {
+        key,
+        title,
+        focus,
+        action,
+    } = head;
+    // What `focus_visible` tests, by hand: the pinned copy shows the ring without the focus.
+    let ring = focus.is_focused(window) && window.last_input_was_keyboard();
     let (toggle_id, action_id) = match slot {
         Slot::InFlow => (SharedString::from(format!("{}-{key}", ids.heading)), None),
         Slot::Pinned => (
@@ -294,6 +347,7 @@ fn heading<V: 'static>(
         .id(toggle_id)
         .test_support()
         .aria_label(title)
+        .aria_expanded(!collapsed)
         .flex_1()
         .flex()
         .items_center()
@@ -303,11 +357,19 @@ fn heading<V: 'static>(
         .font_weight(font::SEMIBOLD)
         .text_color(Hsla::from(t.text_muted))
         .on_click(cx.listener(move |this, _, _, cx| {
-            state(this).toggle(key, slot);
+            state(this).toggle(key);
             cx.notify();
         }))
         .child(if collapsed { "\u{25b8}" } else { "\u{25be}" })
         .child(title);
+    // Only the heading in the flow is a tab stop.
+    let toggle = match slot {
+        Slot::InFlow => toggle
+            .track_focus(&focus.tab_stop(true))
+            // Runs before the focus listener `track_focus` adds, so a click takes no focus.
+            .on_any_mouse_down(|_, window, _| window.prevent_default()),
+        Slot::Pinned => toggle,
+    };
     let action = action.map(|HeadingAction { id, label, run }| {
         let id = action_id.map_or_else(|| ElementId::from(id), ElementId::from);
         action_button(id, label, &t).on_click(cx.listener(move |this, _, _, cx| run(this, cx)))
@@ -316,18 +378,28 @@ fn heading<V: 'static>(
         .flex()
         .items_center()
         .gap(space::S8)
-        .px(space::S12)
-        .py(space::S8)
+        // The border is always there, so the ring moves nothing.
+        .px(space::S12 - layout::FOCUS_RING)
+        .py(space::S8 - layout::FOCUS_RING)
+        .border(layout::FOCUS_RING)
+        .border_color(if ring {
+            Hsla::from(t.accent)
+        } else {
+            transparent_black()
+        })
         .child(toggle)
         .children(action)
 }
 
 /// The scroll area: every section, heading then content, in one scrolling column, and over it
-/// the heading of the section at the top edge once its own has scrolled away.
+/// the heading of the section at the top edge once its own has scrolled away. The headings'
+/// focus handles are the pane's, so the focus stays on one across a layout switch.
 pub(crate) fn details_scroll<V: 'static>(
     this: &mut V,
     state: fn(&mut V) -> &mut ScrollState,
+    split: fn(&V) -> &DetailsSplit,
     sections: Vec<Section<V>>,
+    window: &mut Window,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let t = *cx.tokens();
@@ -342,7 +414,7 @@ pub(crate) fn details_scroll<V: 'static>(
         .flex_col()
         .overflow_y_scroll()
         .track_scroll(&state(this).handle);
-    let mut headings = Vec::with_capacity(sections.len());
+    let mut heads = Vec::with_capacity(sections.len());
     for Section {
         key,
         title,
@@ -351,20 +423,33 @@ pub(crate) fn details_scroll<V: 'static>(
     } in sections
     {
         let collapsed = state(this).is_collapsed(key);
-        let row = heading(
-            state,
-            ids,
-            (key, title),
-            collapsed,
-            action.clone(),
-            Slot::InFlow,
-            cx,
-        );
-        headings.push((key, title, action));
+        let head = Head {
+            key,
+            title,
+            focus: split(this).pane_focus(key, cx),
+            action,
+        };
+        let row = Probe {
+            key,
+            into: |frame| &mut frame.headings,
+            frame: frame.clone(),
+            child: heading(
+                state,
+                ids,
+                head.clone(),
+                collapsed,
+                Slot::InFlow,
+                window,
+                cx,
+            )
+            .into_any_element(),
+        };
+        heads.push(head);
         let content =
             (!collapsed).then(|| div().px(space::S12).pb(space::S8).child(content(this, cx)));
         column = column.child(Probe {
             key,
+            into: |frame| &mut frame.sections,
             frame: frame.clone(),
             child: div()
                 .id(SharedString::from(format!("{}-{key}", ids.section)))
@@ -379,36 +464,39 @@ pub(crate) fn details_scroll<V: 'static>(
                 .into_any_element(),
         });
     }
-    let pinned = cx.processor(move |this: &mut V, key: &'static str, _, cx| {
-        let Some((key, title, action)) = headings.iter().find(|h| h.0 == key).cloned() else {
+    let focus = heads.iter().map(|h| (h.key, h.focus.clone())).collect();
+    let pinned = cx.processor(move |this: &mut V, key: &'static str, window, cx| {
+        let Some(head) = heads.iter().find(|h| h.key == key).cloned() else {
             return div().into_any_element();
         };
         let collapsed = state(this).is_collapsed(key);
         let t = *cx.tokens();
-        heading(
-            state,
-            ids,
-            (key, title),
-            collapsed,
-            action,
-            Slot::Pinned,
-            cx,
-        )
-        .id(ids.pinned)
-        .test_support()
-        .w_full()
-        .bg(Hsla::from(t.surface))
-        .border_b(layout::BORDER)
-        .border_color(Hsla::from(t.border))
-        // The wheel still scrolls the area under it; clicks and hover stop here.
-        .block_mouse_except_scroll()
-        .into_any_element()
+        div()
+            .id(ids.pinned)
+            .test_support()
+            .w_full()
+            .bg(Hsla::from(t.surface))
+            .border_b(layout::BORDER)
+            .border_color(Hsla::from(t.border))
+            // The wheel still scrolls the area under it; clicks and hover stop here.
+            .block_mouse_except_scroll()
+            .child(heading(
+                state,
+                ids,
+                head,
+                collapsed,
+                Slot::Pinned,
+                window,
+                cx,
+            ))
+            .into_any_element()
     });
     DetailsScroll {
         column: column.into_any_element(),
         handle: state(this).handle.clone(),
         frame,
         pinned: Box::new(pinned),
+        focus,
     }
     .into_any_element()
 }
@@ -423,6 +511,8 @@ struct DetailsScroll {
     handle: ScrollHandle,
     frame: Rc<RefCell<Frame>>,
     pinned: BuildPinned,
+    /// Each heading's focus handle, by section.
+    focus: Vec<(&'static str, FocusHandle)>,
 }
 
 impl IntoElement for DetailsScroll {
@@ -447,10 +537,18 @@ impl DetailsScroll {
                     .iter()
                     .find(|l| l.0 == key)
                     .map(|&(_, id, count)| (window.layout_bounds(id).top() - area.top(), count));
+                let heading = frame
+                    .headings
+                    .iter()
+                    .find(|h| h.0 == key)
+                    .map_or(Pixels::ZERO, |&(_, id)| {
+                        window.layout_bounds(id).size.height
+                    });
                 SectionBox {
                     key,
                     top: b.top() - area.top(),
                     height: b.size.height,
+                    heading,
                     lines,
                 }
             })
@@ -480,6 +578,7 @@ impl Element for DetailsScroll {
         {
             let mut frame = self.frame.borrow_mut();
             frame.sections.clear();
+            frame.headings.clear();
             frame.lines.clear();
         }
         (self.column.request_layout(window, cx), ())
@@ -495,11 +594,22 @@ impl Element for DetailsScroll {
         cx: &mut App,
     ) -> Option<AnyElement> {
         let boxes = self.boxes(area, window);
+        let focused = self
+            .focus
+            .iter()
+            .find(|(_, handle)| handle.is_focused(window))
+            .map(|&(key, _)| key);
         {
             let mut frame = self.frame.borrow_mut();
             let offset = self.handle.offset();
-            let anchor =
-                |frame: &Frame| Anchor::at(&frame.geometry, -offset.y, frame.pinned.map(|p| p.2));
+            let anchor = |frame: &Frame| {
+                let pinned = frame.pinned.map(|p| p.2);
+                Anchor::at(&frame.geometry, &boxes, -offset.y, pinned)
+            };
+            let moved_to = focused.filter(|_| focused != frame.focused);
+            frame.focused = focused;
+            // A toggle or a new record says where to be; otherwise a heading the focus moved
+            // to is brought into view.
             let edge = match frame.pending.take() {
                 Some(Target::Top) => Some(Pixels::ZERO),
                 Some(Target::Keep { key, at }) => boxes
@@ -507,9 +617,16 @@ impl Element for DetailsScroll {
                     .find(|b| b.key == key)
                     .map(|b| b.top - at)
                     .or_else(|| Some(anchor(&frame).edge(&boxes))),
-                // A wheel step leaves the boxes as they were and the offset to GPUI.
-                None if boxes != frame.geometry => Some(anchor(&frame).edge(&boxes)),
-                None => None,
+                None => {
+                    // A wheel step leaves the boxes as they were and the offset to GPUI.
+                    let kept = (boxes != frame.geometry).then(|| anchor(&frame).edge(&boxes));
+                    moved_to
+                        .and_then(|key| {
+                            let from = kept.unwrap_or(-offset.y);
+                            reveal(&boxes, key, from, area.size.height)
+                        })
+                        .or(kept)
+                }
             };
             if let Some(edge) = edge {
                 // The column clamps it to its range when it prepaints.
@@ -564,9 +681,12 @@ impl Element for DetailsScroll {
     }
 }
 
-/// A section's box, passed through as it is; it notes its layout for the scroll area.
+/// A section's box or heading row, passed through as it is; it notes its layout for the scroll
+/// area.
 struct Probe {
     key: &'static str,
+    /// The list its layout goes in.
+    into: fn(&mut Frame) -> &mut Vec<(&'static str, LayoutId)>,
     frame: Rc<RefCell<Frame>>,
     child: AnyElement,
 }
@@ -599,7 +719,7 @@ impl Element for Probe {
         cx: &mut App,
     ) -> (LayoutId, ()) {
         let layout = self.child.request_layout(window, cx);
-        self.frame.borrow_mut().sections.push((self.key, layout));
+        (self.into)(&mut self.frame.borrow_mut()).push((self.key, layout));
         (layout, ())
     }
 
@@ -750,5 +870,150 @@ impl Element for Lines {
         for row in rows {
             row.paint(window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::details_split::SplitIds;
+    use gpui_kit::{TestAppContext, VisualTestContext, px};
+
+    /// Three sections of plain content, `tall` high, in a window 600 high.
+    struct Harness {
+        split: DetailsSplit,
+        scroll: ScrollState,
+        tall: [Pixels; 3],
+    }
+
+    const KEYS: [&str; 3] = ["a", "b", "c"];
+
+    impl gpui_kit::Render for Harness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let sections = KEYS
+                .into_iter()
+                .zip(self.tall)
+                .map(|(key, height)| {
+                    Section::new(key, key, move |_: &mut Self, _| {
+                        div().h(height).into_any_element()
+                    })
+                })
+                .collect();
+            let area = details_scroll(
+                self,
+                |this| &mut this.scroll,
+                |this| &this.split,
+                sections,
+                window,
+                cx,
+            );
+            div().size_full().flex().flex_col().child(area)
+        }
+    }
+
+    fn open(
+        cx: &mut TestAppContext,
+        tall: [Pixels; 3],
+    ) -> (gpui_kit::Entity<Harness>, &mut VisualTestContext) {
+        crate::test_support::init(cx);
+        let ids = SplitIds {
+            split: "h-split",
+            body: "h-body",
+            overlay: "h-overlay",
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| Harness {
+            split: DetailsSplit::new(ids, px(0.), window, cx),
+            scroll: ScrollState::new(ScrollIds {
+                scroll: "h-scroll",
+                section: "h-section",
+                heading: "h-sec",
+                pinned: "h-pinned",
+            }),
+            tall,
+        });
+        cx.simulate_resize(size(px(800.), px(600.)));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    /// How far below the top edge section `key` starts, in the frame last drawn.
+    fn below(cx: &mut VisualTestContext, key: &str) -> Pixels {
+        use gpui_kit::test::TestWindowExt as _;
+        cx.update(|window, _| {
+            window.find(format!("h-section-{key}")).bounds().top()
+                - window.find("h-scroll").bounds().top()
+        })
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    /// Scrolls so that section `key` starts `at` below the top edge.
+    fn scroll_to(cx: &mut VisualTestContext, key: &str, at: Pixels) {
+        let by = at - below(cx, key);
+        crate::test_support::wheel(cx, "h-scroll", by);
+    }
+
+    fn focus(
+        view: &gpui_kit::Entity<Harness>,
+        key: &'static str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let handle = view.read(cx).split.pane_focus(key, cx);
+        window.focus(&handle, cx);
+    }
+
+    #[gpui_kit::test]
+    fn focus_moving_as_content_arrives_above_keeps_a_visible_heading(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, [px(400.), px(200.), px(2_000.)]);
+        scroll_to(cx, "b", px(-50.));
+        let at = below(cx, "c");
+        cx.update(|window, cx| {
+            focus(&view, "c", window, cx);
+            view.update(cx, |h, cx| {
+                h.tall[0] = px(1_400.);
+                cx.notify();
+            });
+        });
+        assert_eq!(below(cx, "c"), at, "it was in view and stays put");
+        assert_eq!(below(cx, "b"), px(-50.));
+    }
+
+    #[gpui_kit::test]
+    fn focus_moving_as_content_arrives_above_still_reveals(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, [px(400.), px(2_000.), px(2_000.)]);
+        scroll_to(cx, "b", px(-50.));
+        cx.update(|window, cx| {
+            focus(&view, "c", window, cx);
+            view.update(cx, |h, cx| {
+                h.tall[0] = px(1_400.);
+                cx.notify();
+            });
+        });
+        let height = cx.update(|window, _| window.viewport_size().height);
+        assert!(below(cx, "c") > px(0.) && below(cx, "c") < height);
+        let shown = below(cx, "c");
+        draw(cx);
+        assert_eq!(below(cx, "c"), shown);
+    }
+
+    #[gpui_kit::test]
+    fn a_toggle_wins_over_a_focus_move_in_the_same_frame(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, [px(400.), px(2_000.), px(2_000.)]);
+        scroll_to(cx, "b", px(100.));
+        cx.update(|window, cx| {
+            // Heading `a` is above the view, so revealing it would move everything.
+            focus(&view, "a", window, cx);
+            view.update(cx, |h, cx| {
+                h.scroll.toggle("b");
+                cx.notify();
+            });
+        });
+        assert_eq!(below(cx, "b"), px(100.), "the toggled heading stays");
+        // The reveal is not kept for a later frame either.
+        draw(cx);
+        assert_eq!(below(cx, "b"), px(100.));
     }
 }

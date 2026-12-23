@@ -22,7 +22,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Hsla, Image, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Task, TestSupportExt as _, div, img, relative,
+    StyledImage as _, Task, TestSupportExt as _, Window, div, img, relative,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -584,7 +584,11 @@ impl NetworkView {
             .whitespace_nowrap()
     }
 
-    pub(super) fn render_details(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_details(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = *cx.tokens();
         let shell = div()
             .id("net-details")
@@ -596,7 +600,9 @@ impl NetworkView {
             .border_color(Hsla::from(t.border))
             .bg(Hsla::from(t.surface))
             .text_size(font::BODY)
-            .text_color(Hsla::from(t.text));
+            .text_color(Hsla::from(t.text))
+            // A click would focus the pane; the list keeps the keys instead.
+            .on_any_mouse_down(|_, window, _| window.prevent_default());
         let snap = self.session.read(cx).snapshot().clone();
         let rec = self
             .selected
@@ -620,6 +626,13 @@ impl NetworkView {
             self.details.last_shown.clear();
             self.details.scroll.reset();
         }
+        // A collapsed section draws nothing, so bytes the store dropped are let go here.
+        self.details.last_shown.retain(|(_, kind), _| {
+            matches!(
+                rec.body(*kind),
+                BodyState::Captured(_) | BodyState::TooLarge { .. }
+            )
+        });
         // Waits for bodies that are no longer pending end with them.
         self.details
             .pending
@@ -800,7 +813,14 @@ impl NetworkView {
             "Related",
             move |this: &mut Self, cx| this.related_body(&r, cx),
         ));
-        let scroll = details_scroll(self, |this| &mut this.details.scroll, sections, cx);
+        let scroll = details_scroll(
+            self,
+            |this| &mut this.details.scroll,
+            |this| &this.split,
+            sections,
+            window,
+            cx,
+        );
         let wanted = std::mem::take(&mut self.details.wanted);
         self.details.cache.retain(|k, _| wanted.contains(k));
         self.details.wanted = wanted;
@@ -939,10 +959,7 @@ impl NetworkView {
                 shown
             }
             // A body that is gone or failed shows that, never an earlier one.
-            _ => {
-                self.details.last_shown.remove(&at);
-                shown
-            }
+            _ => shown,
         }
     }
 

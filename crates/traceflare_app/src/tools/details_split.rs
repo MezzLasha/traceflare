@@ -74,7 +74,8 @@ pub(crate) struct DetailsSplit {
     overlay_end: FocusHandle,
     /// Keeps Tab out of what the overlay covers, from wherever it starts.
     _tab: Subscription,
-    header_buttons: RefCell<HashMap<&'static str, FocusHandle>>,
+    /// Focus handles of what the pane draws in both layouts, so focus survives a switch.
+    pane_handles: RefCell<HashMap<&'static str, FocusHandle>>,
 }
 
 impl DetailsSplit {
@@ -126,14 +127,21 @@ impl DetailsSplit {
             covered,
             overlay_end,
             _tab,
-            header_buttons: RefCell::default(),
+            pane_handles: RefCell::default(),
         }
     }
 
+    /// The handle of the control or heading `id` in the pane, made on first use.
+    pub(crate) fn pane_focus(&self, id: &'static str, cx: &App) -> FocusHandle {
+        let mut handles = self.pane_handles.borrow_mut();
+        handles
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
     pub(crate) fn header_button(&self, id: &'static str, cx: &App) -> Button {
-        let mut handles = self.header_buttons.borrow_mut();
-        let focus = handles.entry(id).or_insert_with(|| cx.focus_handle());
-        Button::new(id).track_focus(focus)
+        Button::new(id).track_focus(&self.pane_focus(id, cx))
     }
 
     /// The layout this frame uses. A caller asks before it builds a placeholder pane.
@@ -142,8 +150,9 @@ impl DetailsSplit {
     }
 
     /// `list` alone, beside `pane`, or under `pane`, by [`Self::layout`]. If the pane holds focus,
-    /// a layout switch keeps it on the same header button or moves it to the new pane container.
-    /// Closing moves it to `list_focus`.
+    /// a layout switch keeps it on the same control or moves it to the new pane container.
+    /// Closing moves it to `list_focus`, and so does a focused control or heading that the pane
+    /// no longer draws.
     pub fn render<V: 'static>(
         &self,
         list: AnyElement,
@@ -170,16 +179,36 @@ impl DetailsSplit {
                 };
                 (layout, handle)
             });
-            let keeps_header_focus = next_layout.is_some()
+            let keeps_control_focus = next_layout.is_some()
                 && self
-                    .header_buttons
+                    .pane_handles
                     .borrow()
                     .values()
                     .any(|handle| handle.is_focused(window));
-            if had_pane_focus && !keeps_header_focus {
+            if had_pane_focus && !keeps_control_focus {
                 let target = pane_focus.as_ref().map_or(list_focus, |(_, handle)| handle);
                 window.focus(target, cx);
             }
+        }
+        // A heading or a button can go with its record while it has the focus, or get the focus
+        // back from the palette after it went, and keys sent to what is not drawn reach no
+        // handler. Only the drawn frame tells: a pane may be a cached view, built after this.
+        let focused = self
+            .pane_handles
+            .borrow()
+            .values()
+            .find(|handle| handle.is_focused(window))
+            .cloned();
+        if let Some(control) = focused {
+            let pane = pane_focus.as_ref().map(|(_, handle)| handle.clone());
+            let list = list_focus.clone();
+            window.defer(cx, move |window, cx| {
+                if control.is_focused(window)
+                    && !pane.is_some_and(|pane| pane.contains(&control, window))
+                {
+                    window.focus(&list, cx);
+                }
+            });
         }
         let pane = pane.zip(pane_focus.as_ref());
 
@@ -468,6 +497,27 @@ mod tests {
             }
         }
 
+        /// The pane's Tab stops: the header controls, then what follows them.
+        fn stops(self) -> Vec<&'static str> {
+            let headings: &[&'static str] = match self {
+                Case::Network => &[
+                    "net-sec-overview",
+                    "net-sec-request-headers",
+                    "net-sec-response-headers",
+                    "net-sec-request-body",
+                    "net-sec-response-body",
+                    "net-sec-timing",
+                    "net-sec-related",
+                ],
+                Case::Logs | Case::Performance => &[],
+            };
+            self.controls().iter().chain(headings).copied().collect()
+        }
+
+        fn last_stop(self) -> &'static str {
+            self.stops().last().expect("a pane has a stop")
+        }
+
         fn list(self) -> &'static str {
             match self {
                 Case::Network => "net-list",
@@ -663,11 +713,11 @@ mod tests {
             }
         }
 
-        /// The header control that has the keyboard focus, if any.
+        /// The pane's Tab stop that has the keyboard focus, if any.
         fn focused_control(self, cx: &mut VisualTestContext) -> Option<&'static str> {
             cx.update(|window, cx| {
                 window.render_frame(cx);
-                self.controls().iter().copied().find(|id| {
+                self.stops().into_iter().find(|id| {
                     window
                         .try_find(*id)
                         .is_some_and(|e| e.focused() == Some(true))
@@ -1064,7 +1114,7 @@ mod tests {
             for (stop, handle) in covered_handles.iter().enumerate() {
                 for (key, expected) in [
                     ("tab", case.controls()[0]),
-                    ("shift-tab", case.close()),
+                    ("shift-tab", case.last_stop()),
                 ] {
                     cx.update(|window, cx| window.focus(handle, cx));
                     frame(cx);
@@ -1114,11 +1164,11 @@ mod tests {
         fn tab_leaves_the_side_by_side_pane_after_an_overlay(case, cx) {
             let (shell, cx) = case.open(cx, case.narrow());
             case.focus_list(&shell, cx);
-            assert!(case.tab_to(case.close(), 12, cx));
+            assert!(case.tab_to(case.last_stop(), 12, cx));
             resize(cx, 1280.);
             assert!(!exists(cx, case.overlay()));
             case.focus_list(&shell, cx);
-            assert!(case.tab_to(case.close(), 12, cx));
+            assert!(case.tab_to(case.last_stop(), 12, cx));
             cx.simulate_keystrokes("tab");
             assert_eq!(case.focused_control(cx), None, "{case:?}: Tab still traps focus");
         }
@@ -1156,6 +1206,67 @@ mod tests {
             assert_eq!(focused(cx), close, "palette returns focus to Close");
             assert_eq!(case.focused_control(cx), Some(case.close()));
         }
+    }
+
+    per_list_tool! {
+        fn clearing_the_selection_under_a_header_button_leaves_keys_in_the_list(case, cx) {
+            let (shell, cx) = case.open(cx, 1280.);
+            case.focus_list(&shell, cx);
+            assert!(case.tab_to(case.close(), 12, cx));
+            let to = Location {
+                page: match case {
+                    Case::Logs => Page::Tool(Tool::Logs),
+                    _ => Page::Tool(Tool::Network),
+                },
+                selection: None,
+                range: None,
+            };
+            shell.update_in(cx, |s, w, cx| s.navigate(to, w, cx));
+            cx.run_until_parked();
+            frame(cx);
+            assert!(exists(cx, case.pane()), "{case:?}: the placeholder is shown");
+            assert!(case.list_focused(&shell, cx), "{case:?}");
+        }
+    }
+
+    per_tool! {
+        fn a_header_button_keeps_focus_while_only_the_page_redraws(case, cx) {
+            let (shell, cx) = case.open(cx, 1280.);
+            case.focus_list(&shell, cx);
+            assert!(case.tab_to(case.close(), 12, cx));
+            // Performance builds its pane in a cached view, so this redraws the page without it.
+            shell.update(cx, |s, cx| match case {
+                Case::Network => s.network_view().update(cx, |_, cx| cx.notify()),
+                Case::Logs => s.logs_view().update(cx, |_, cx| cx.notify()),
+                Case::Performance => s.performance_view().update(cx, |_, cx| cx.notify()),
+            });
+            cx.run_until_parked();
+            frame(cx);
+            assert_eq!(case.focused_control(cx), Some(case.close()), "{case:?}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_network_overlay_left_open_does_not_take_tab_on_logs(cx: &mut TestAppContext) {
+        // Narrow enough for the Network overlay, wide enough for Logs side by side.
+        let (_shell, cx) = Case::Network.open(cx, 1000.);
+        assert!(exists(cx, Case::Network.overlay()));
+        press(cx, "cmd-5", "ctrl-5");
+        frame(cx);
+        assert!(!exists(cx, "net-list"), "on another page");
+        // An observer hears a key only when nothing stopped it on the way.
+        let heard = Rc::new(Cell::new(false));
+        let ears = heard.clone();
+        cx.update(|_, cx| {
+            cx.observe_keystrokes(move |event, _, _| {
+                if event.keystroke.key == "tab" {
+                    ears.set(true);
+                }
+            })
+            .detach();
+        });
+        cx.simulate_keystrokes("tab");
+        assert!(heard.get(), "the Tab reaches the app");
     }
 
     /// The point over frame `seq`'s bar in the frame chart, for a pointer that has to hover and

@@ -791,7 +791,7 @@ impl Render for NetworkView {
         let pane = (self.details.open
             && !self.filtered.is_empty()
             && (self.selected.is_some() || self.split.layout(window) == Layout::SideBySide))
-            .then(|| self.render_details(cx));
+            .then(|| self.render_details(window, cx));
         let content = self
             .split
             .render(body, &self.focus_handle(cx), pane, window, cx);
@@ -2904,6 +2904,98 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn losing_the_section_under_the_pinned_heading_keeps_the_view(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let events = |u: &mut HttpUpdate| {
+            u.events = (0..40)
+                .map(|i| (format!("Event {i}"), SessionTime(i * MS)))
+                .collect();
+        };
+        let (_shell, _view, cx, h, mut w, run) = connected_with(cx, |w, run| {
+            put(w, run, 0, |u| {
+                events(u);
+                u.error = Some("SocketException: refused".into());
+            });
+        });
+        cx.simulate_resize(size(px(1280.), px(600.)));
+        cx.run_until_parked();
+        frame(cx);
+        scroll_to(cx, "error", px(10.));
+        let edge = drawn_top(cx, "net-details-scroll");
+        assert!(
+            drawn(cx, "net-pinned").is_some_and(|p| p.top() < edge),
+            "the Error heading pushes the Overview copy"
+        );
+        let overview = drawn_top(cx, "net-section-overview");
+        put(&mut w, run, 0, events);
+        h.snaps.send(w.publish()).unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(drawn(cx, "net-section-error").is_none(), "the error went");
+        assert_eq!(drawn_top(cx, "net-section-overview"), overview);
+    }
+
+    #[gpui_kit::test]
+    fn a_heading_right_under_the_pinned_one_keeps_its_place(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let text = numbered(500);
+        let (_shell, _view, cx, h, mut w, run) = connected_with(cx, |w, run| {
+            let id = put(w, run, 0, |u| {
+                u.response_headers = Vec::new();
+                u.events = (0..40)
+                    .map(|i| (format!("Event {i}"), SessionTime(i * MS)))
+                    .collect();
+            });
+            w.set_body_state(id, BodyKind::Response, body(&text, text.len() as u64));
+        });
+        cx.simulate_resize(size(px(1280.), px(700.)));
+        cx.run_until_parked();
+        frame(cx);
+        scroll_to(cx, "request-body", px(5.));
+        let height = drawn(cx, "net-pinned").expect("pinned").size.height;
+        scroll_to(cx, "request-body", height);
+        let edge = drawn_top(cx, "net-details-scroll");
+        assert_eq!(drawn_top(cx, "net-section-request-body") - edge, height);
+        assert_eq!(drawn_top(cx, "net-pinned"), edge, "not pushed yet");
+        put(&mut w, run, 0, |u| {
+            u.response_headers = (0..80)
+                .map(|i| (format!("x-{i}"), vec!["v".into()]))
+                .collect();
+        });
+        h.snaps.send(w.publish()).unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            present(cx, "net-response-headers-79"),
+            "the headers arrived"
+        );
+        assert_eq!(drawn_top(cx, "net-section-request-body") - edge, height);
+    }
+
+    #[gpui_kit::test]
+    fn an_evicted_body_is_released_while_its_section_is_collapsed(cx: &mut TestAppContext) {
+        let bytes: StdArc<[u8]> = StdArc::from(b"hello".to_vec());
+        let held = StdArc::downgrade(&bytes);
+        let (_shell, _view, cx, h, mut w, run) = connected_with(cx, |w, run| {
+            let id = put(w, run, 0, |_| {});
+            let body = traceflare_store::net::Body { bytes, full_len: 5 };
+            w.set_body_state(id, BodyKind::Response, BodyState::Captured(body));
+        });
+        assert!(present(cx, "net-body-line-0"));
+        click(cx, "net-sec-response-body");
+        assert!(held.upgrade().is_some(), "still captured");
+        w.set_body_state(
+            EntryId { run, seq: 0 },
+            BodyKind::Response,
+            BodyState::Evicted { len: 5 },
+        );
+        h.snaps.send(w.publish()).unwrap();
+        cx.run_until_parked();
+        frame(cx);
+        assert!(held.upgrade().is_none(), "the evicted bytes are freed");
+    }
+
+    #[gpui_kit::test]
     fn content_above_a_toggled_heading_does_not_move(cx: &mut TestAppContext) {
         use gpui_kit::px;
         let cx = open_tall(cx, &numbered(2_000), 1280., 1000.);
@@ -3111,5 +3203,657 @@ mod tests {
         traceflare_store::budget::check(draw_p99 <= Duration::from_micros(4_000), || {
             format!("details scroll UI-thread p99 {draw_p99:?}")
         });
+    }
+
+    // ---- the details and the keyboard ----
+
+    /// Network with the details open on the first of `rows` requests, each with a short response
+    /// body, in a window `width` wide, and the keyboard focus in the list.
+    fn open_from_the_list(
+        cx: &mut TestAppContext,
+        rows: u64,
+        width: f32,
+    ) -> (gpui_kit::Entity<NetworkView>, &mut VisualTestContext) {
+        use gpui_kit::{px, size};
+        let snap = snapshot(|w, run| {
+            for seq in 0..rows {
+                let id = put(w, run, seq, |_| {});
+                w.set_body_state(id, BodyKind::Response, body(b"one\ntwo", 7));
+            }
+        });
+        let (_shell, view, cx) = open_details_over(cx, snap, 0);
+        cx.simulate_resize(size(px(width), px(1000.)));
+        cx.run_until_parked();
+        frame(cx);
+        let list = view.read_with(cx, |v, cx| v.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&list, cx));
+        frame(cx);
+        (view, cx)
+    }
+
+    fn list_is_focused(view: &gpui_kit::Entity<NetworkView>, cx: &mut VisualTestContext) -> bool {
+        let list = view.read_with(cx, |v, cx| v.focus_handle(cx));
+        cx.update(|window, _| list.is_focused(window))
+    }
+
+    /// `key` moves the selection one row down and the details show that request.
+    fn moves_the_selection(
+        view: &gpui_kit::Entity<NetworkView>,
+        cx: &mut VisualTestContext,
+        key: &str,
+        after: &str,
+    ) {
+        let before = view.read_with(cx, |v, _| v.selected()).expect("selected");
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        frame(cx);
+        let now = view.read_with(cx, |v, _| v.selected());
+        assert_eq!(now, Some(before + 1), "{key} after {after}");
+        let shown = text_of(cx, "net-details-url").expect("the details are open");
+        assert!(shown.contains(&format!("/item/{}?", before + 1)), "{shown}");
+    }
+
+    fn clicks_keep_the_list_focused(cx: &mut TestAppContext, width: f32) {
+        use gpui_kit::{Modifiers, MouseButton};
+        let (view, cx) = open_from_the_list(cx, 20, width);
+        for target in ["net-details-url", "net-sec-overview", "net-body-line-0"] {
+            for key in ["down", "j"] {
+                let expanded = present(cx, "net-overview-start");
+                click(cx, target);
+                assert!(list_is_focused(&view, cx), "after a click on {target}");
+                assert_eq!(
+                    present(cx, "net-overview-start") != expanded,
+                    target == "net-sec-overview",
+                    "only the heading's click toggles its section"
+                );
+                moves_the_selection(&view, cx, key, &format!("a click on {target}"));
+            }
+        }
+        // Any button, not only the left one.
+        let at = crate::test_support::bounds_of(cx, "net-details-url").center();
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        frame(cx);
+        assert!(list_is_focused(&view, cx), "after a right click");
+    }
+
+    #[gpui_kit::test]
+    fn a_click_in_the_details_keeps_the_list_focused_beside_it(cx: &mut TestAppContext) {
+        clicks_keep_the_list_focused(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn a_click_in_the_details_keeps_the_list_focused_over_it(cx: &mut TestAppContext) {
+        clicks_keep_the_list_focused(cx, 960.);
+    }
+
+    /// Every Tab stop of the details pane of a request without an error, in order.
+    const STOPS: [&str; 10] = [
+        "net-copy-url",
+        "net-copy-headers",
+        "net-details-close",
+        "net-sec-overview",
+        "net-sec-request-headers",
+        "net-sec-response-headers",
+        "net-sec-request-body",
+        "net-sec-response-body",
+        "net-sec-timing",
+        "net-sec-related",
+    ];
+
+    fn focused(cx: &mut VisualTestContext, id: &str) -> bool {
+        cx.update(|window, _| {
+            window
+                .try_find(id.to_string())
+                .is_some_and(|e| e.focused() == Some(true))
+        })
+    }
+
+    fn tab(cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes("tab");
+    }
+
+    fn shift_tab(cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes("shift-tab");
+    }
+
+    fn tab_to(cx: &mut VisualTestContext, id: &str) {
+        for _ in 0..20 {
+            if focused(cx, id) {
+                return;
+            }
+            tab(cx);
+        }
+        panic!("Tab never reached {id}");
+    }
+
+    /// A key down and up, which is what clicks a focused element.
+    fn activate(cx: &mut VisualTestContext, key: &str) {
+        cx.update(|window, cx| window.press(key, cx));
+        cx.run_until_parked();
+        frame(cx);
+    }
+
+    fn expanded(cx: &mut VisualTestContext, id: &str) -> Option<bool> {
+        cx.update(|window, _| window.find(id.to_string()).expanded())
+    }
+
+    fn tab_order_at(cx: &mut TestAppContext, width: f32) {
+        let (_view, cx) = open_from_the_list(cx, 1, width);
+        for id in &STOPS {
+            tab(cx);
+            assert!(focused(cx, id), "the next Tab stop is {id}");
+        }
+        tab(cx);
+        let next = STOPS.iter().find(|id| focused(cx, id));
+        // The overlay keeps the focus in itself; beside the list it moves on.
+        let expected = (width < 1280.).then_some(&STOPS[0]);
+        assert_eq!(next, expected, "after the last heading");
+    }
+
+    #[gpui_kit::test]
+    fn tab_from_the_list_reaches_every_heading_in_order_beside_it(cx: &mut TestAppContext) {
+        tab_order_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn tab_from_the_list_reaches_every_heading_in_order_over_it(cx: &mut TestAppContext) {
+        tab_order_at(cx, 960.);
+    }
+
+    #[gpui_kit::test]
+    fn the_error_heading_is_a_tab_stop_in_its_place(cx: &mut TestAppContext) {
+        let snap = one_request(|u| u.error = Some("SocketException: refused".into()));
+        let (_shell, _view, cx) = open_details_over(cx, snap, 0);
+        tab_to(cx, "net-sec-overview");
+        tab(cx);
+        assert!(focused(cx, "net-sec-error"));
+        tab(cx);
+        assert!(focused(cx, "net-sec-request-headers"));
+    }
+
+    #[gpui_kit::test]
+    fn a_focused_heading_that_goes_away_leaves_the_keys_working(cx: &mut TestAppContext) {
+        let (_shell, _view, cx, h, mut w, run) = connected_with(cx, |w, run| {
+            put(w, run, 0, |u| u.error = Some("refused".into()));
+        });
+        tab_to(cx, "net-sec-error");
+        put(&mut w, run, 0, |_| {});
+        h.snaps.send(w.publish()).unwrap();
+        cx.run_until_parked();
+        assert!(!present(cx, "net-sec-error"), "the error went");
+        tab(cx);
+        assert!(focused(cx, "net-copy-url"), "Tab starts at the pane's top");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!present(cx, "net-details"), "Esc closes the details");
+    }
+
+    fn enter_and_space_at(cx: &mut TestAppContext, width: f32) {
+        let (_view, cx) = open_from_the_list(cx, 1, width);
+        tab_to(cx, "net-sec-overview");
+        for (key, open) in [("enter", false), ("space", true)] {
+            activate(cx, key);
+            assert_eq!(present(cx, "net-overview-start"), open, "{key}");
+            assert_eq!(expanded(cx, "net-sec-overview"), Some(open), "{key}");
+            assert!(focused(cx, "net-sec-overview"), "{key} keeps the focus");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn enter_and_space_toggle_a_focused_heading_beside_the_list(cx: &mut TestAppContext) {
+        enter_and_space_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn enter_and_space_toggle_a_focused_heading_over_the_list(cx: &mut TestAppContext) {
+        enter_and_space_at(cx, 960.);
+    }
+
+    fn title_and_state_at(cx: &mut TestAppContext, width: f32) {
+        use gpui_kit::px;
+        let cx = open_tall(cx, &numbered(200), width, 1000.);
+        for (key, title) in SECTIONS {
+            let id = format!("net-sec-{key}");
+            assert_eq!(text_of(cx, &id).as_deref(), Some(title));
+            assert_eq!(expanded(cx, &id), Some(true), "{key}");
+        }
+        click(cx, "net-sec-overview");
+        assert_eq!(expanded(cx, "net-sec-overview"), Some(false));
+        scroll_to(cx, "response-body", px(-500.));
+        assert_eq!(
+            text_of(cx, "net-pinned-toggle").as_deref(),
+            Some("Response body")
+        );
+        assert_eq!(expanded(cx, "net-pinned-toggle"), Some(true));
+    }
+
+    #[gpui_kit::test]
+    fn headings_carry_their_title_and_state_beside_the_list(cx: &mut TestAppContext) {
+        title_and_state_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn headings_carry_their_title_and_state_over_the_list(cx: &mut TestAppContext) {
+        title_and_state_at(cx, 960.);
+    }
+
+    #[gpui_kit::test]
+    fn a_click_on_the_pinned_heading_takes_no_focus(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        for width in [1280., 960.] {
+            let cx = open_tall(cx, &numbered(500), width, 1000.);
+            scroll_to(cx, "response-body", px(-2_000.));
+            cx.update(|window, cx| window.blur(cx));
+            for id in ["net-pinned-action", "net-pinned-toggle"] {
+                click(cx, id);
+                let focused = cx.update(|window, cx| window.focused(cx));
+                assert!(focused.is_none(), "{id} at {width} takes no focus");
+            }
+            cx.update(|window, _| window.remove_window());
+        }
+    }
+
+    fn click_then_tab_at(cx: &mut TestAppContext, width: f32) {
+        let (view, cx) = open_from_the_list(cx, 3, width);
+        click(cx, "net-sec-overview");
+        click(cx, "net-details-url");
+        assert!(list_is_focused(&view, cx));
+        tab_to(cx, "net-sec-overview");
+        activate(cx, "enter");
+        assert!(
+            present(cx, "net-overview-start"),
+            "opened again from the keyboard"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn tab_still_reaches_a_heading_after_a_click_beside_the_list(cx: &mut TestAppContext) {
+        click_then_tab_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn tab_still_reaches_a_heading_after_a_click_over_the_list(cx: &mut TestAppContext) {
+        click_then_tab_at(cx, 960.);
+    }
+
+    /// Where the details pane was painted with the focus ring, in the next frame.
+    fn rings(cx: &mut VisualTestContext) -> Vec<gpui_kit::Bounds<gpui_kit::Pixels>> {
+        use gpui_kit::{Hsla, bounds, point, px, size};
+        use traceflare_ui::theme::TokensExt as _;
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let accent = Hsla::from(cx.tokens().accent);
+            let scale = window.scale_factor();
+            let pane = window.find("net-details").bounds();
+            let mut rings: Vec<_> = window
+                .painted_quads()
+                .into_iter()
+                // Any opacity: the overlay fades its whole content in.
+                .filter(|q| q.border_color.alpha(1.) == accent && q.border_widths.top.0 > 0.)
+                .map(|q| {
+                    let at = |v: gpui_kit::ScaledPixels| px(v.0 / scale);
+                    bounds(
+                        point(at(q.bounds.origin.x), at(q.bounds.origin.y)),
+                        size(at(q.bounds.size.width), at(q.bounds.size.height)),
+                    )
+                })
+                .filter(|b| pane.contains(&b.center()))
+                .collect();
+            // One border is painted as several quads of the same bounds.
+            rings.dedup();
+            rings
+        })
+    }
+
+    fn ring_at(cx: &mut TestAppContext, width: f32) {
+        let (_view, cx) = open_from_the_list(cx, 1, width);
+        let row = |cx: &mut VisualTestContext| {
+            (
+                drawn(cx, "net-section-overview").unwrap(),
+                drawn(cx, "net-sec-overview").unwrap(),
+            )
+        };
+        let unfocused = row(cx);
+        click(cx, "net-sec-overview");
+        click(cx, "net-sec-overview");
+        assert_eq!(rings(cx), Vec::new(), "a click shows no ring");
+        tab_to(cx, "net-sec-overview");
+        let ring = rings(cx);
+        assert_eq!(ring.len(), 1, "one ring");
+        let (section, toggle) = row(cx);
+        assert_eq!(ring[0].top(), section.top());
+        assert!(ring[0].contains(&toggle.center()));
+        assert_eq!((section, toggle), unfocused, "the ring moves nothing");
+        // A click elsewhere leaves the focus on the heading and hides the ring.
+        click(cx, "net-details-url");
+        assert!(focused(cx, "net-sec-overview"));
+        assert_eq!(rings(cx), Vec::new());
+    }
+
+    #[gpui_kit::test]
+    fn a_heading_shows_the_focus_ring_only_from_the_keyboard_beside_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        ring_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn a_heading_shows_the_focus_ring_only_from_the_keyboard_over_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        ring_at(cx, 960.);
+    }
+
+    /// Section `key`'s whole heading row is inside the scroll area, under no pinned copy.
+    fn assert_in_view(cx: &mut VisualTestContext, key: &str) {
+        let area = drawn(cx, "net-details-scroll").unwrap();
+        let top = drawn_top(cx, &section_id(key));
+        let toggle = drawn(cx, &format!("net-sec-{key}")).unwrap();
+        // The row is padded alike above and below its toggle.
+        let bottom = toggle.bottom() + (toggle.top() - top);
+        assert!(top >= area.top(), "{key} starts above the view");
+        assert!(bottom <= area.bottom(), "{key} ends below the view");
+        if let Some(pinned) = drawn(cx, "net-pinned") {
+            assert!(top >= pinned.bottom(), "{key} is under the pinned copy");
+        }
+    }
+
+    fn tab_scrolls_at(cx: &mut TestAppContext, width: f32) {
+        let cx = open_tall(cx, &numbered(200), width, 600.);
+        assert!(
+            drawn_top(cx, "net-section-timing") > drawn(cx, "net-details-scroll").unwrap().bottom(),
+            "there is something to scroll to"
+        );
+        tab_to(cx, "net-details-close");
+        for (key, _) in SECTIONS {
+            tab(cx);
+            // The frame the Tab causes shows the heading.
+            assert!(focused(cx, &format!("net-sec-{key}")));
+            assert_in_view(cx, key);
+        }
+        for (key, _) in SECTIONS.iter().rev().skip(1) {
+            shift_tab(cx);
+            assert!(focused(cx, &format!("net-sec-{key}")));
+            assert_in_view(cx, key);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tab_to_a_heading_out_of_view_scrolls_it_into_view_beside_the_list(cx: &mut TestAppContext) {
+        tab_scrolls_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn tab_to_a_heading_out_of_view_scrolls_it_into_view_over_the_list(cx: &mut TestAppContext) {
+        tab_scrolls_at(cx, 960.);
+    }
+
+    fn a_covered_heading_at(cx: &mut TestAppContext, width: f32) {
+        use gpui_kit::px;
+        let cx = open_tall(cx, &numbered(500), width, 1000.);
+        tab_to(cx, "net-sec-response-body");
+        scroll_to(cx, "response-body", px(-2_000.));
+        let edge = drawn_top(cx, "net-details-scroll");
+        let ring = rings(cx);
+        assert_eq!(ring.len(), 1, "the pinned copy shows the ring: {ring:?}");
+        assert_eq!(ring[0].top(), edge);
+        // Enter acts on what the copy shows, so the heading stays in view.
+        for open in [false, true] {
+            activate(cx, "enter");
+            assert_eq!(expanded(cx, "net-sec-response-body"), Some(open));
+            assert_eq!(drawn_top(cx, "net-section-response-body"), edge);
+        }
+        // Moving the focus back onto a covered heading scrolls it out from under the copy.
+        tab(cx);
+        assert!(focused(cx, "net-sec-timing"));
+        scroll_to(cx, "response-body", px(-2_000.));
+        assert!(drawn(cx, "net-pinned").is_some());
+        shift_tab(cx);
+        assert_eq!(drawn_top(cx, "net-section-response-body"), edge);
+        assert!(drawn(cx, "net-pinned").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn a_heading_under_the_pinned_copy_stays_usable_beside_the_list(cx: &mut TestAppContext) {
+        a_covered_heading_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn a_heading_under_the_pinned_copy_stays_usable_over_the_list(cx: &mut TestAppContext) {
+        a_covered_heading_at(cx, 960.);
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_away_from_a_focused_heading_does_not_scroll_back(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        let cx = open_tall(cx, &numbered(500), 1280., 1000.);
+        tab_to(cx, "net-sec-request-headers");
+        scroll_to(cx, "response-body", px(-2_000.));
+        let line = line_at_the_edge(cx, 0..500);
+        frame(cx);
+        assert_eq!(line_at_the_edge(cx, 0..500), line);
+        assert!(focused(cx, "net-sec-request-headers"));
+    }
+
+    fn escape_from_a_heading_at(cx: &mut TestAppContext, width: f32) {
+        let (view, cx) = open_from_the_list(cx, 1, width);
+        tab_to(cx, "net-sec-request-headers");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        frame(cx);
+        assert!(!present(cx, "net-details"), "the details closed");
+        assert!(list_is_focused(&view, cx));
+    }
+
+    #[gpui_kit::test]
+    fn escape_on_a_heading_closes_the_details_beside_the_list(cx: &mut TestAppContext) {
+        escape_from_a_heading_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn escape_on_a_heading_closes_the_details_over_the_list(cx: &mut TestAppContext) {
+        escape_from_a_heading_at(cx, 960.);
+    }
+
+    #[gpui_kit::test]
+    fn a_focused_heading_keeps_focus_across_the_layout_switch(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let (_view, cx) = open_from_the_list(cx, 1, 1280.);
+        tab_to(cx, "net-sec-request-headers");
+        for width in [960., 1280.] {
+            cx.simulate_resize(size(px(width), px(1000.)));
+            cx.run_until_parked();
+            frame(cx);
+            assert_eq!(present(cx, "net-details-overlay"), width == 960.);
+            assert!(focused(cx, "net-sec-request-headers"), "at {width}");
+        }
+    }
+
+    /// Like [`open_from_the_list`] with three requests, the first of them failed, fed by a live
+    /// session.
+    fn open_on_a_failed_request(
+        cx: &mut TestAppContext,
+        width: f32,
+    ) -> (
+        gpui_kit::Entity<NetworkView>,
+        &mut VisualTestContext,
+        crate::test_support::FakeHandle,
+        traceflare_store::SessionWriter,
+        RunId,
+    ) {
+        use gpui_kit::{px, size};
+        let (_shell, view, cx, h, w, run) = connected_with(cx, |w, run| {
+            put(w, run, 0, |u| u.error = Some("refused".into()));
+            put(w, run, 1, |_| {});
+            put(w, run, 2, |_| {});
+        });
+        cx.simulate_resize(size(px(width), px(1000.)));
+        cx.run_until_parked();
+        frame(cx);
+        let list = view.read_with(cx, |v, cx| v.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&list, cx));
+        frame(cx);
+        (view, cx, h, w, run)
+    }
+
+    fn settle(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        frame(cx);
+    }
+
+    /// `j` moves the selection to the next request and a tool shortcut leaves Network.
+    fn keys_work(view: &gpui_kit::Entity<NetworkView>, cx: &mut VisualTestContext, after: &str) {
+        moves_the_selection(view, cx, "j", after);
+        press(cx, "cmd-5", "ctrl-5");
+        settle(cx);
+        assert!(
+            !present(cx, "net-list"),
+            "Cmd-5 leaves Network after {after}"
+        );
+    }
+
+    fn the_palette_leaves_the_error_behind_at(cx: &mut TestAppContext, width: f32) {
+        let (view, cx, ..) = open_on_a_failed_request(cx, width);
+        tab_to(cx, "net-sec-error");
+        press(cx, "cmd-k", "ctrl-k");
+        settle(cx);
+        cx.simulate_input("item/1");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.selected()), Some(1));
+        assert!(!present(cx, "net-sec-error"));
+        keys_work(&view, cx, "the palette opened another request");
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_palette_leaves_the_focused_error_beside_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_palette_leaves_the_error_behind_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_palette_leaves_the_focused_error_over_the_list(cx: &mut TestAppContext) {
+        the_palette_leaves_the_error_behind_at(cx, 960.);
+    }
+
+    fn the_error_goes_under_the_palette_at(cx: &mut TestAppContext, width: f32) {
+        let (view, cx, h, mut w, run) = open_on_a_failed_request(cx, width);
+        tab_to(cx, "net-sec-error");
+        press(cx, "cmd-k", "ctrl-k");
+        settle(cx);
+        put(&mut w, run, 0, |_| {});
+        h.snaps.send(w.publish()).unwrap();
+        settle(cx);
+        assert!(!present(cx, "net-sec-error"), "the error went");
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        keys_work(&view, cx, "the palette closed");
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_focused_error_goes_under_the_palette_beside_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_error_goes_under_the_palette_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_focused_error_goes_under_the_palette_over_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_error_goes_under_the_palette_at(cx, 960.);
+    }
+
+    fn the_error_is_focused_and_gone_in_one_frame_at(cx: &mut TestAppContext, width: f32) {
+        let (view, cx, ..) = open_on_a_failed_request(cx, width);
+        tab_to(cx, "net-sec-overview");
+        cx.update(|window, cx| {
+            // The next Tab stop is the error heading; no frame is drawn with it focused.
+            window.focus_next(cx);
+            view.update(cx, |v, cx| v.select_next(cx));
+        });
+        settle(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.selected()), Some(1));
+        assert!(!present(cx, "net-sec-error"));
+        keys_work(&view, cx, "the error was focused and gone at once");
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_when_the_error_is_focused_and_gone_in_one_frame_beside_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_error_is_focused_and_gone_in_one_frame_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_when_the_error_is_focused_and_gone_in_one_frame_over_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_error_is_focused_and_gone_in_one_frame_at(cx, 960.);
+    }
+
+    #[gpui_kit::test]
+    fn focus_that_moved_after_the_frame_was_drawn_stays_there(cx: &mut TestAppContext) {
+        let (view, cx, ..) = open_on_a_failed_request(cx, 1280.);
+        tab_to(cx, "net-sec-error");
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.select_next(cx));
+            // A frame drawn inside an input event, which then moves the focus.
+            window.refresh();
+            window.draw(cx).clear(cx);
+            view.update(cx, |v, cx| v.focus_search(window, cx));
+        });
+        settle(cx);
+        assert!(!present(cx, "net-sec-error"));
+        assert!(cx.update(|window, cx| view.read(cx).filter_focused(window, cx)));
+    }
+
+    /// Back to no selection with `control` focused: the pane shows its placeholder beside the
+    /// list, or closes over it.
+    fn the_selection_clears_under_at(cx: &mut TestAppContext, control: &str, width: f32) {
+        use gpui_kit::component::WindowExt as _;
+        let (view, cx) = open_from_the_list(cx, 3, width);
+        tab_to(cx, control);
+        press(cx, "cmd-[", "ctrl-[");
+        settle(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.selected()), None);
+        assert_eq!(present(cx, "net-details"), width == 1280.);
+        press(cx, "cmd-k", "ctrl-k");
+        settle(cx);
+        let palette = cx.update(|window, cx| window.has_active_dialog(cx));
+        assert!(palette, "Cmd-K opens the palette after {control} went");
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        let selected = view.read_with(cx, |v, _| v.selected());
+        assert!(
+            selected.is_some(),
+            "j selects a request after {control} went"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_selection_clears_under_a_focused_heading_beside_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_selection_clears_under_at(cx, "net-sec-timing", 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_selection_clears_under_a_focused_header_button_beside_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_selection_clears_under_at(cx, "net-copy-url", 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_selection_clears_under_a_focused_heading_over_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_selection_clears_under_at(cx, "net-sec-timing", 960.);
     }
 }

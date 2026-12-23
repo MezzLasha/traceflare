@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod cross_links;
+pub(crate) mod details_scroll;
 pub(crate) mod details_split;
 pub mod logs;
 pub mod memory;

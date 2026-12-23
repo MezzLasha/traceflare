@@ -2105,4 +2105,363 @@ mod tests {
             }
         }
     }
+
+    // ---- one scroll area in the details ----
+
+    fn top(cx: &mut VisualTestContext, id: &'static str) -> gpui_kit::Pixels {
+        crate::test_support::bounds_of(cx, id).top()
+    }
+
+    /// One wheel step over a response body, with the window `width` wide.
+    fn wheel_over_a_body(cx: &mut TestAppContext, width: f32) {
+        use gpui_kit::{px, size};
+        let text: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let snap = snapshot(|w, run| {
+            let id = put(w, run, 0, |u| u.error = None);
+            w.set_body_state(
+                id,
+                BodyKind::Response,
+                body(text.as_bytes(), text.len() as u64),
+            );
+        });
+        let (_shell, _view, cx) = open_details_over(cx, snap, 0);
+        cx.simulate_resize(size(px(width), px(1000.)));
+        cx.run_until_parked();
+        frame(cx);
+        let heading = top(cx, "net-sec-response-body");
+        let line = top(cx, "net-body-line-10");
+        crate::test_support::wheel(cx, "net-body-line-2", px(-100.));
+        frame(cx);
+        let heading_moved = heading - top(cx, "net-sec-response-body");
+        let line_moved = line - top(cx, "net-body-line-10");
+        assert_eq!(
+            heading_moved,
+            px(100.),
+            "the details scroll by the wheel's distance"
+        );
+        assert_eq!(
+            line_moved, heading_moved,
+            "the body's lines move with their heading"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_wheel_over_a_body_moves_it_with_its_heading_beside_the_list(cx: &mut TestAppContext) {
+        wheel_over_a_body(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn a_wheel_over_a_body_moves_it_with_its_heading_over_the_list(cx: &mut TestAppContext) {
+        wheel_over_a_body(cx, 960.);
+    }
+
+    /// Network with the details open on one request whose response body is `text`, in a window
+    /// `width` by `height`.
+    fn open_body<'a>(
+        cx: &'a mut TestAppContext,
+        text: &[u8],
+        width: f32,
+        height: f32,
+    ) -> &'a mut VisualTestContext {
+        use gpui_kit::{px, size};
+        let snap = snapshot(|w, run| {
+            let id = put(w, run, 0, |u| {
+                u.response_headers = vec![("content-type".into(), vec!["text/plain".into()])];
+            });
+            w.set_body_state(id, BodyKind::Response, body(text, text.len() as u64));
+        });
+        let (_shell, _view, cx) = open_details_over(cx, snap, 0);
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        frame(cx);
+        cx
+    }
+
+    fn numbered(lines: usize) -> Vec<u8> {
+        (0..lines)
+            .map(|i| format!("line {i}\n"))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    fn line_id(i: usize) -> String {
+        format!("net-body-line-{i}")
+    }
+
+    /// The first body line on screen in the last frame, looking at `range`.
+    fn first_line(cx: &mut VisualTestContext, range: std::ops::Range<usize>) -> Option<usize> {
+        cx.update(|window, _| {
+            range
+                .into_iter()
+                .find(|&i| window.try_find(line_id(i)).is_some())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn body_lines_stay_one_row_apart_at_every_offset(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        use traceflare_ui::tokens::row;
+        let cx = open_body(cx, &numbered(10_000), 1280., 1000.);
+        let line_top = |cx: &mut VisualTestContext, i: usize| {
+            cx.update(|window, _| window.find(line_id(i)).bounds().top())
+        };
+        let first = first_line(cx, 0..10_000).expect("a line on screen");
+        let gap = line_top(cx, first) - top(cx, "net-sec-response-body") - row::LOG * first as f32;
+        for _ in 0..5 {
+            crate::test_support::wheel(cx, "net-details-scroll", px(-1_234.));
+            let i = first_line(cx, 0..10_000).expect("a line on screen");
+            assert!(i > first, "the wheel moved the body");
+            assert_eq!(
+                line_top(cx, i + 1) - line_top(cx, i),
+                row::LOG,
+                "at line {i}"
+            );
+            assert_eq!(
+                line_top(cx, i) - top(cx, "net-sec-response-body") - row::LOG * i as f32,
+                gap,
+                "line {i} keeps its place under the heading"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn collapsing_a_body_changes_the_height_by_its_content_only(cx: &mut TestAppContext) {
+        let cx = open_body(cx, &numbered(50), 1280., 1000.);
+        const SECTIONS: [&str; 7] = [
+            "net-section-overview",
+            "net-section-request-headers",
+            "net-section-response-headers",
+            "net-section-request-body",
+            "net-section-response-body",
+            "net-section-timing",
+            "net-section-related",
+        ];
+        let measure = |cx: &mut VisualTestContext| {
+            let heights = SECTIONS.map(|id| crate::test_support::bounds_of(cx, id).size.height);
+            let content = crate::test_support::bounds_of(cx, "net-section-related").bottom()
+                - top(cx, "net-section-overview");
+            (heights, content)
+        };
+        let (before, content_before) = measure(cx);
+        click(cx, "net-sec-response-body");
+        assert!(!present(cx, "net-body-line-0"), "the body collapsed");
+        let (after, content_after) = measure(cx);
+        let body = SECTIONS
+            .iter()
+            .position(|&id| id == "net-section-response-body")
+            .unwrap();
+        let lost = before[body] - after[body];
+        assert!(lost >= traceflare_ui::tokens::row::LOG * 50., "{lost:?}");
+        assert_eq!(content_before - content_after, lost);
+        for (i, id) in SECTIONS.iter().enumerate().filter(|&(i, _)| i != body) {
+            assert_eq!(before[i], after[i], "{id} keeps its height");
+        }
+    }
+
+    /// A request with a long body and enough headers that the details scroll even while the
+    /// body's preview is still rendering.
+    fn tall_request(w: &mut traceflare_store::SessionWriter, run: RunId, seq: u64) {
+        let text = numbered(200);
+        let id = put(w, run, seq, |u| {
+            u.response_headers = (0..60)
+                .map(|i| (format!("x-{i}"), vec!["v".into()]))
+                .collect();
+        });
+        w.set_body_state(id, BodyKind::Response, body(&text, text.len() as u64));
+    }
+
+    /// Scrolls the details down, collapses Request headers, then calls `change`; afterwards the
+    /// details are at the top and Request headers is still collapsed.
+    fn details_return_to_the_top(
+        cx: &mut VisualTestContext,
+        change: impl FnOnce(&mut VisualTestContext),
+    ) {
+        use gpui_kit::px;
+        click(cx, "net-sec-request-headers");
+        assert!(!present(cx, "net-request-headers-0"));
+        crate::test_support::wheel(cx, "net-details-scroll", px(-600.));
+        assert!(top(cx, "net-section-overview") < top(cx, "net-details-scroll"));
+        change(cx);
+        assert_eq!(
+            top(cx, "net-section-overview"),
+            top(cx, "net-details-scroll"),
+            "the details start at the top"
+        );
+        assert!(present(cx, "net-sec-request-headers"));
+        assert!(
+            !present(cx, "net-request-headers-0"),
+            "a collapsed section stays collapsed"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn selecting_another_request_scrolls_the_details_to_the_top(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let snap = snapshot(|w, run| {
+            for seq in 0..2 {
+                tall_request(w, run, seq);
+            }
+        });
+        let (_shell, view, cx) = open_details_over(cx, snap, 0);
+        cx.simulate_resize(size(px(1280.), px(1000.)));
+        cx.run_until_parked();
+        frame(cx);
+        details_return_to_the_top(cx, |cx| click_row(cx, 1));
+        assert_eq!(view.read_with(cx, |v, _| v.selected()), Some(1));
+    }
+
+    #[gpui_kit::test]
+    fn a_new_session_scrolls_the_details_to_the_top(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let (_shell, _view, cx, h, _w, _run) = connected_with(cx, |w, run| tall_request(w, run, 0));
+        cx.simulate_resize(size(px(1280.), px(1000.)));
+        cx.run_until_parked();
+        frame(cx);
+        details_return_to_the_top(cx, |cx| {
+            // The new session's request has the same id as the old one's.
+            let (mut w2, run2) = writer();
+            tall_request(&mut w2, run2, 0);
+            let _ = w2.publish();
+            put(&mut w2, run2, 1, |_| {});
+            h.snaps.send(w2.publish()).unwrap();
+            cx.run_until_parked();
+            frame(cx);
+            click_row(cx, 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn long_body_lines_are_cut_with_an_ellipsis(cx: &mut TestAppContext) {
+        use traceflare_ui::tokens::row;
+        let text = "x".repeat(3_000);
+        let cx = open_body(cx, text.as_bytes(), 1280., 1000.);
+        let line = crate::test_support::bounds_of(cx, "net-body-line-0");
+        assert_eq!(line.size.height, row::LOG, "one row");
+        assert!(line.right() <= crate::test_support::bounds_of(cx, "net-details-scroll").right());
+        assert!(!present(cx, "net-body-line-1"));
+        let shown = text_of(cx, "net-body-line-0").unwrap();
+        assert_eq!(shown, format!("{}\u{2026}", &text[..2_000]));
+        click(cx, "net-copy-body");
+        assert_eq!(clipboard(cx), Some(text), "Copy body copies the whole line");
+    }
+
+    /// A response body of 1,048,575 empty lines: the most lines a preview has.
+    fn huge_body() -> Vec<u8> {
+        vec![b'\n'; super::super::body::RENDER_MAX - 1]
+    }
+    const HUGE_LINES: usize = super::super::body::RENDER_MAX - 1;
+
+    /// Rows built by one frame, and the most the scroll area's height allows.
+    fn lines_in_a_frame(cx: &mut VisualTestContext) -> (usize, usize) {
+        use crate::tools::details_scroll::LINES;
+        let viewport = crate::test_support::bounds_of(cx, "net-details-scroll")
+            .size
+            .height;
+        LINES.with(|c| c.set(0));
+        cx.update(|window, cx| window.render_frame(cx));
+        let bound = 2 * (viewport / traceflare_ui::tokens::row::LOG).ceil() as usize;
+        (LINES.with(|c| c.get()), bound)
+    }
+
+    /// Scrolls so that the Response body's heading is at the top of the details.
+    fn to_the_body(cx: &mut VisualTestContext) {
+        let by = top(cx, "net-details-scroll") - top(cx, "net-section-response-body");
+        crate::test_support::wheel(cx, "net-details-scroll", by);
+    }
+
+    #[gpui_kit::test]
+    fn a_one_mebibyte_body_builds_only_visible_lines(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        let text = huge_body();
+        for (width, height) in [(960., 600.), (1800., 1000.)] {
+            let cx = open_body(cx, &text, width, height);
+            to_the_body(cx);
+            for at in ["top", "middle", "end"] {
+                match at {
+                    "middle" => crate::test_support::wheel(
+                        cx,
+                        "net-details-scroll",
+                        -traceflare_ui::tokens::row::LOG * (HUGE_LINES / 2) as f32,
+                    ),
+                    "end" => crate::test_support::wheel(cx, "net-details-scroll", px(-1e9)),
+                    _ => {}
+                }
+                let (built, bound) = lines_in_a_frame(cx);
+                assert!(
+                    built > 0 && built <= bound,
+                    "{built} lines at the {at}, {width}"
+                );
+                let found = cx.update(|window, _| {
+                    (0..400)
+                        .filter(|&i| window.try_find(line_id(i)).is_some())
+                        .count()
+                });
+                match at {
+                    "top" => assert_eq!(found, built, "the lines built are the ones found"),
+                    _ => assert_eq!(found, 0, "nothing near the start is built at the {at}"),
+                }
+                if at == "end" {
+                    assert!(present(cx, &line_id(HUGE_LINES - 1)), "the last line shows");
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn toggling_and_wheeling_a_huge_body_build_only_visible_lines(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        let cx = open_body(cx, &huge_body(), 1280., 1000.);
+        to_the_body(cx);
+        let toggle = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.click("net-sec-response-body", cx));
+            lines_in_a_frame(cx)
+        };
+        let (built, bound) = toggle(cx);
+        assert!(built <= bound, "{built} lines on the collapse frame");
+        assert!(!present(cx, "net-body-line-0"), "the body collapsed");
+        let (built, bound) = toggle(cx);
+        assert!(built <= bound, "{built} lines on the expand frame");
+        // The preview of a collapsed body is dropped; it renders again off the UI thread.
+        cx.run_until_parked();
+        let (built, bound) = lines_in_a_frame(cx);
+        assert!(built > 0 && built <= bound, "{built} lines once it is back");
+        let over = crate::test_support::bounds_of(cx, "net-details-scroll").center();
+        for dy in [px(-30.), px(-500_000.), px(-1e9)] {
+            cx.simulate_event(gpui_kit::ScrollEvent {
+                position: over,
+                delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), dy)),
+                modifiers: gpui_kit::Modifiers::none(),
+                ..Default::default()
+            });
+            let (built, bound) = lines_in_a_frame(cx);
+            assert!(
+                built > 0 && built <= bound,
+                "{built} lines on a wheel of {dy:?}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_the_details_rebuilds_no_chrome(cx: &mut TestAppContext) {
+        use crate::perf::{Counter, snapshot as renders};
+        use gpui_kit::px;
+        let cx = open_body(cx, &numbered(500), 1280., 1000.);
+        let start = top(cx, "net-section-overview");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let before = renders();
+        for _ in 0..6 {
+            crate::test_support::wheel(cx, "net-details-scroll", px(-30.));
+        }
+        let after = renders();
+        assert_eq!(start - top(cx, "net-section-overview"), px(180.));
+        let delta = |c: Counter| after[c as usize] - before[c as usize];
+        for part in [
+            Counter::NetworkToolbar,
+            Counter::TitleBar,
+            Counter::Sidebar,
+            Counter::Strip,
+        ] {
+            assert_eq!(delta(part), 0, "{} rebuilt while scrolling", part.name());
+        }
+    }
 }

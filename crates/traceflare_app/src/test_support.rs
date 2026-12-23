@@ -282,6 +282,27 @@ pub fn bounds_of(
     })
 }
 
+/// One wheel step of `dy` with the pointer at the centre of the test-supported element `over`,
+/// then the frame that shows it. Frames are drawn as the platform draws them, without
+/// re-rendering views that did not change.
+pub fn wheel(cx: &mut VisualTestContext, over: &str, dy: gpui_kit::Pixels) {
+    let at = cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        window
+            .try_find(over.to_string())
+            .unwrap_or_else(|| panic!("no element {over:?} on screen"))
+            .bounds()
+            .center()
+    });
+    cx.simulate_event(gpui_kit::ScrollEvent {
+        position: at,
+        delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), dy)),
+        modifiers: gpui_kit::Modifiers::none(),
+        ..Default::default()
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
 /// Drags the divider on the left edge of the test-supported pane `pane_id` until the pointer is
 /// at window x `to_x`, as a user would, and lets the app settle.
 pub fn drag_divider(cx: &mut VisualTestContext, pane_id: &'static str, to_x: gpui_kit::Pixels) {

@@ -268,6 +268,8 @@ div()
   re-renders for the new selection.
   The header-row controls are `gpui_kit` `Button`s, as in `logs/toolbar.rs`: a tab stop, the library's focus ring on
   keyboard focus only, Enter and Space. From the covered body, Tab enters at the first control and Shift+Tab at the last.
+  From anywhere else, Tab and Shift+Tab step past everything the overlay covers, so no covered element is a tab stop
+  while it is open.
   Inside the overlay, gpui-base cycles focus within the pane. The trap handle belongs to the open overlay and expires
   when the pane closes or switches to side by side. Header buttons keep their focus handles across both layouts, so
   the same button keeps focus after a resize and the palette can return focus to it.

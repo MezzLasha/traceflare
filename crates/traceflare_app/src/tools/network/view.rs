@@ -13,6 +13,7 @@ use crate::facet::Facet;
 use crate::nav::{EntryId, SessionTime, TimeRange};
 use crate::session_model::SessionModel;
 use crate::shell::strip::session_span;
+use crate::tools::details_split::{DetailsSplit, Layout, SplitIds};
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Size;
@@ -29,7 +30,7 @@ use traceflare_store::net::StatusClass;
 use traceflare_store::net_query::{
     ClassSet, MethodSet, NetFilter, NetTab, count_requests, filter_requests,
 };
-use traceflare_ui::tokens::{motion, row};
+use traceflare_ui::tokens::{layout, motion, row};
 
 /// What the Network table tells the shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +119,8 @@ pub struct NetworkView {
     pub(super) selected: Option<u32>,
     /// The details pane and what it caches.
     pub(super) details: DetailsState,
+    /// The list beside the details pane, or the pane over the list.
+    pub(super) split: DetailsSplit,
     /// A selection from the location, waiting for the filter result it depends on.
     pending: Option<EntryId>,
     applied: Option<Key>,
@@ -187,6 +190,16 @@ impl NetworkView {
             facet.also_observe(&input, fcx);
             facet
         });
+        let split = DetailsSplit::new(
+            SplitIds {
+                split: "net-split",
+                body: "net-body",
+                overlay: "net-details-overlay",
+            },
+            layout::NET_LIST_MIN,
+            window,
+            cx,
+        );
         Self {
             session,
             filter: NetFilter::default(),
@@ -198,6 +211,7 @@ impl NetworkView {
             table,
             selected: None,
             details: DetailsState::new(),
+            split,
             pending: None,
             applied: None,
             active: false,
@@ -773,11 +787,14 @@ impl Render for NetworkView {
                 )
                 .into_any_element()
         };
-        let content = if self.details.open && !self.filtered.is_empty() {
-            self.with_details(body, cx)
-        } else {
-            body
-        };
+        // Over the list, the pane shows nothing until a request is selected.
+        let pane = (self.details.open
+            && !self.filtered.is_empty()
+            && (self.selected.is_some() || self.split.layout(window) == Layout::SideBySide))
+            .then(|| self.render_details(cx));
+        let content = self
+            .split
+            .render(body, &self.focus_handle(cx), pane, window, cx);
         div()
             .size_full()
             .flex()
@@ -2036,6 +2053,56 @@ mod tests {
             Counter::Strip,
         ] {
             assert_eq!(delta(part), 0, "{} rebuilt while scrolling", part.name());
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_table_scrolls_sideways_to_the_waterfall_column(cx: &mut TestAppContext) {
+        use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, point, px, size};
+        let snap = snapshot(|w, run| feed(w, run, 0, 20));
+        let (shell, cx) = open_shell_snapshot(cx, snap);
+        for (window, pane) in [
+            (traceflare_ui::tokens::layout::WINDOW_MIN, false),
+            (size(px(1280.), px(800.)), true),
+        ] {
+            cx.simulate_resize(window);
+            press(cx, "cmd-4", "ctrl-4");
+            frame(cx);
+            let view = shell.read_with(cx, |s, _| s.network_view().clone());
+            if pane {
+                click_row(cx, 0);
+                cx.simulate_keystrokes("enter");
+                cx.run_until_parked();
+                frame(cx);
+            }
+            assert_eq!(view.read_with(cx, |v, _| v.details_open()), pane);
+            let handle = view.read_with(cx, |v, cx| {
+                v.table.read(cx).horizontal_scroll_handle.clone()
+            });
+            let max = handle.max_offset().x;
+            assert!(max > px(0.), "nothing to scroll at {window:?}");
+            let list = cx.update(|window, _| window.find("net-list").bounds());
+            cx.simulate_event(ScrollEvent {
+                position: list.center(),
+                delta: ScrollDelta::Pixels(point(px(-5_000.), px(0.))),
+                modifiers: Modifiers::none(),
+                ..Default::default()
+            });
+            frame(cx);
+            assert_eq!(handle.offset().x, -max, "the wheel stops at the end");
+            let (head, cell) = cx.update(|window, _| {
+                let row = (0..20usize)
+                    .find(|&i| window.try_find(("net-waterfall", i)).is_some())
+                    .expect("a row on screen");
+                (
+                    window.find("net-waterfall-head").bounds(),
+                    window.find(("net-waterfall", row)).bounds(),
+                )
+            });
+            assert_eq!(head.left(), cell.left(), "header and rows move together");
+            for b in [head, cell] {
+                assert!(b.left() >= list.left() && b.right() <= list.right());
+            }
         }
     }
 }

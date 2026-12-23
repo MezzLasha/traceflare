@@ -733,7 +733,7 @@ mod tests {
         }
         let window = |floor: Pixels| f32::from(floor + DETAILS_MIN + SIDEBAR_WIDTH);
         assert_eq!(window(NET_LIST_MIN), 1128.);
-        assert_eq!(window(FRAMES_LIST_MIN), 1029.);
+        assert_eq!(window(FRAMES_LIST_MIN), 1160.);
         assert_eq!(window(LOGS_LIST_MIN), 960.);
     }
 
@@ -1423,16 +1423,15 @@ mod tests {
                 let viewport = viewport_width(cx);
                 let pane = bounds_of(cx, case.pane());
                 for id in [case.pane(), case.list(), case.close()] {
-                    // The Logs header is 2 px wider than the narrowest pane.
-                    if id == case.close()
-                        && matches!(case, Case::Logs)
-                        && pane.size.width <= DETAILS_MIN
-                    {
-                        continue;
-                    }
                     let right = bounds_of(cx, id).right();
                     assert!(right <= viewport, "{case:?} after {step}: {id} ends at {right:?}");
                 }
+                let close = bounds_of(cx, case.close()).right();
+                assert!(
+                    close <= pane.right(),
+                    "{case:?} after {step}: Close ends at {close:?}, past the pane's {:?}",
+                    pane.right()
+                );
             };
             drag_and_check(case, cx, px(0.));
             on_screen(cx, "a far-left drag");
@@ -1449,9 +1448,6 @@ mod tests {
         }
     }
 
-    // The columns add up to 131 px more than FRAMES_LIST_MIN, so the last ones are off to the side
-    // at the floor. Run with --ignored once the floor matches the columns.
-    #[ignore = "FRAMES_LIST_MIN is narrower than the frames table's columns"]
     #[gpui_kit::test]
     fn the_frames_table_shows_every_column_at_its_floor(cx: &mut TestAppContext) {
         let case = Case::Performance;

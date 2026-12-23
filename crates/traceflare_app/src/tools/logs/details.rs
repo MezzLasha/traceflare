@@ -317,7 +317,14 @@ impl LogsView {
                     .flex()
                     .items_center()
                     .gap(space::S8)
-                    .child(div().flex_1().font_weight(font::SEMIBOLD).child("Details"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(font::SEMIBOLD)
+                            .child("Details"),
+                    )
                     .child(
                         self.split
                             .header_button("logs-copy-text", cx)

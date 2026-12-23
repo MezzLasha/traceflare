@@ -260,7 +260,7 @@ pub mod layout {
     pub const NET_LIST_MIN: Pixels = px(640.);
     /// The narrowest the Performance frames list may be beside the details pane: its columns'
     /// natural width.
-    pub const FRAMES_LIST_MIN: Pixels = px(541.);
+    pub const FRAMES_LIST_MIN: Pixels = px(672.);
     /// The narrowest the Logs list may be beside the details pane.
     pub const LOGS_LIST_MIN: Pixels = px(472.);
     pub const START_WIDTH: Pixels = px(720.);
@@ -479,7 +479,7 @@ mod tests {
                 layout::FRAMES_LIST_MIN,
                 layout::LOGS_LIST_MIN
             ],
-            [px(640.), px(541.), px(472.)]
+            [px(640.), px(672.), px(472.)]
         );
     }
 

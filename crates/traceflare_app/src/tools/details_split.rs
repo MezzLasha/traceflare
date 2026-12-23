@@ -1402,10 +1402,12 @@ mod tests {
         fn the_pane_keeps_its_width_across_the_switch(case, cx) {
             let (_shell, cx) = case.open(cx, 1400.);
             let body = bounds_of(cx, case.body());
-            drag_divider(cx, case.pane(), body.right() - px(420.));
+            drag_divider(cx, case.pane(), body.right() - px(500.));
             frame(cx);
             let set = bounds_of(cx, case.pane()).size.width;
-            assert!((set - px(420.)).abs() <= px(1.), "{case:?}: the drag set {set:?}");
+            assert!((set - px(500.)).abs() <= px(1.), "{case:?}: the drag set {set:?}");
+            resize(cx, 1800.);
+            assert_eq!(bounds_of(cx, case.pane()).size.width, set, "{case:?} after growing");
             resize(cx, case.narrow());
             assert!(exists(cx, case.overlay()));
             resize(cx, 1400.);
@@ -1463,6 +1465,61 @@ mod tests {
             "the last column ends at {:?}, past the table's {:?}",
             last.right(),
             list.right()
+        );
+    }
+
+    /// A split with plain content, to read the width it stores.
+    struct Harness {
+        split: DetailsSplit,
+        focus: FocusHandle,
+    }
+
+    impl gpui_kit::Render for Harness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let pane = div()
+                .id("harness-pane")
+                .test_support()
+                .size_full()
+                .into_any_element();
+            let list = div().size_full().into_any_element();
+            self.split.render(list, &self.focus, Some(pane), window, cx)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_stored_pane_width_stays_within_its_limits(cx: &mut TestAppContext) {
+        crate::test_support::init(cx);
+        let ids = SplitIds {
+            split: "h-split",
+            body: "h-body",
+            overlay: "h-overlay",
+        };
+        let (view, cx) = cx.add_window_view(|window, cx| Harness {
+            split: DetailsSplit::new(ids, NET_LIST_MIN, window, cx),
+            focus: cx.focus_handle(),
+        });
+        cx.simulate_resize(size(px(1800.), px(800.)));
+        let stored = |cx: &mut VisualTestContext| {
+            let state = view.read_with(cx, |v, _| v.split.state.clone());
+            state.read_with(cx, |s, _| s.sizes()[1])
+        };
+        frame(cx);
+        for to in [px(0.), px(1800.), px(0.), px(-500.)] {
+            drag_divider(cx, "harness-pane", to);
+            frame(cx);
+            let width = stored(cx);
+            assert!(
+                (DETAILS_MIN..=layout::DETAILS_MAX).contains(&width),
+                "dragged to {to:?}, the stored pane width is {width:?}"
+            );
+        }
+        resize(cx, 1000.);
+        drag_divider(cx, "harness-pane", px(0.));
+        frame(cx);
+        let width = stored(cx);
+        assert!(
+            (DETAILS_MIN..=px(1000.) - NET_LIST_MIN).contains(&width),
+            "the stored pane width is {width:?} in a 1000 px window"
         );
     }
 }

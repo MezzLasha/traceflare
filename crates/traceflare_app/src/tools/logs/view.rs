@@ -1449,7 +1449,7 @@ impl Render for LogsView {
         // Over the list, the pane shows nothing until a line is selected.
         let pane = (self.details_open
             && (self.selected.is_some() || self.split.layout(window) == Layout::SideBySide))
-            .then(|| self.render_details(cx));
+            .then(|| self.render_details(window, cx));
         let content = self.split.render(list, &self.focus, pane, window, cx);
         div()
             .size_full()
@@ -2326,12 +2326,8 @@ mod tests {
     fn a_ten_thousand_line_record_stays_virtualised_in_details(cx: &mut TestAppContext) {
         let (_shell, view, cx) = open_details_for(cx, 3);
         assert_eq!(view.read_with(cx, |v, _| v.details_lines()), 10_000);
-        let built = cx.update(|window, _| {
-            (0..400)
-                .filter(|i| window.try_find(format!("details-line-{i}")).is_some())
-                .count()
-        });
-        assert!(built > 0 && built < 60, "{built} detail rows built");
+        let (built, bound) = lines_in_a_frame(cx);
+        assert!(built > 0 && built <= bound, "{built} detail rows built");
     }
 
     #[gpui_kit::test]
@@ -2871,5 +2867,749 @@ mod tests {
         });
         assert!(!view.read_with(cx, |v, _| v.is_settled()));
         assert!(present(cx, "logs-match-count"));
+    }
+
+    // ---- one scroll area in the details ----
+
+    use crate::tools::details_scroll::LINES;
+    use gpui_kit::{Bounds, Pixels, px, size};
+    use traceflare_ui::tokens::{layout, row};
+
+    /// Windows that show the details beside the list and over it.
+    const BESIDE: f32 = 1280.;
+    const OVER: f32 = 959.;
+
+    /// Runs `$body` with the details beside the list and over it, each in a test of its own.
+    macro_rules! both_layouts {
+        (fn $name:ident($cx:ident, $width:ident) $body:block) => {
+            mod $name {
+                use super::*;
+                fn run($cx: &mut TestAppContext, $width: f32) $body
+                #[gpui_kit::test]
+                fn beside_the_list(cx: &mut TestAppContext) {
+                    run(cx, BESIDE)
+                }
+                #[gpui_kit::test]
+                fn over_the_list(cx: &mut TestAppContext) {
+                    run(cx, OVER)
+                }
+            }
+        };
+    }
+
+    /// Every section of a Flutter error, in order: key and title.
+    const SECTIONS: [(&str, &str); 6] = [
+        ("overview", "Overview"),
+        ("related", "Related"),
+        ("summary", "Summary"),
+        ("widget", "Caused by widget"),
+        ("stack", "Stack trace"),
+        ("message", "Message"),
+    ];
+
+    /// The sections only a Flutter error has.
+    const ERROR_ONLY: [&str; 3] = ["summary", "widget", "stack"];
+
+    fn numbered(what: &str, n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{what} {i}")).collect()
+    }
+
+    /// A line at `ms` whose message is `text`.
+    fn record(run: RunId, ms: u64, text: String) -> LogInput {
+        LogInput {
+            text,
+            ..log_at(run, ms, LogLevel::Info)
+        }
+    }
+
+    /// A Flutter error at `ms` with 200 stack frames and a message of 200 lines.
+    fn error_at(run: RunId, ms: u64) -> LogInput {
+        LogInput {
+            source: LogSource::FlutterError,
+            error: Some(traceflare_store::logs::ErrorDetail {
+                description: String::new(),
+                summary: "It overflowed".to_string(),
+                widget: Some("Row".to_string()),
+                location: Some("main.dart:10:5".to_string()),
+                stack: numbered("frame", 200),
+                rendered: String::new(),
+            }),
+            ..record(run, ms, numbered("line", 200).join("\n"))
+        }
+    }
+
+    /// An error, then three lines without one.
+    fn error_then_lines(w: &mut traceflare_store::SessionWriter, run: RunId) {
+        w.push_log(error_at(run, 5_000));
+        for i in 1..4 {
+            w.push_log(record(run, 5_000 + i * 1_000, format!("plain {i}")));
+        }
+    }
+
+    /// Opens the details of the first line the way a user does, in a window `width` by `height`.
+    /// The keyboard focus stays in the list.
+    fn open_first(
+        shell: &gpui_kit::Entity<crate::shell::MainWindow>,
+        cx: &mut VisualTestContext,
+        width: f32,
+        height: f32,
+    ) -> gpui_kit::Entity<LogsView> {
+        cx.simulate_resize(size(px(width), px(height)));
+        press(cx, "cmd-5", "ctrl-5");
+        let view = view_of(shell, cx);
+        click(cx, "log-row-0");
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(present(cx, "logs-details-overlay"), width == OVER);
+        view
+    }
+
+    fn open_with(
+        cx: &mut TestAppContext,
+        width: f32,
+        height: f32,
+        build: impl FnOnce(&mut traceflare_store::SessionWriter, RunId),
+    ) -> (gpui_kit::Entity<LogsView>, &mut VisualTestContext) {
+        let (shell, cx) = open_shell_snapshot(cx, snapshot(build));
+        let view = open_first(&shell, cx, width, height);
+        (view, cx)
+    }
+
+    /// Like [`open_with`], fed by a live session.
+    fn open_live(
+        cx: &mut TestAppContext,
+        width: f32,
+        build: impl FnOnce(&mut traceflare_store::SessionWriter, RunId),
+    ) -> (
+        gpui_kit::Entity<LogsView>,
+        &mut VisualTestContext,
+        crate::test_support::FakeHandle,
+        traceflare_store::SessionWriter,
+        RunId,
+    ) {
+        let (shell, cx, h) = open_shell_fake(cx);
+        let (mut w, run) = writer();
+        build(&mut w, run);
+        h.status.send(connected("demo", true)).unwrap();
+        h.snaps.send(w.publish()).unwrap();
+        cx.run_until_parked();
+        let view = open_first(&shell, cx, width, 1000.);
+        (view, cx, h, w, run)
+    }
+
+    fn settle(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        frame(cx);
+    }
+
+    /// Bounds of `id` in the frame last drawn, without drawing another.
+    fn drawn(cx: &mut VisualTestContext, id: &str) -> Option<Bounds<Pixels>> {
+        cx.update(|window, _| window.try_find(id.to_string()).map(|e| e.bounds()))
+    }
+
+    fn top(cx: &mut VisualTestContext, id: &str) -> Pixels {
+        drawn(cx, id)
+            .unwrap_or_else(|| panic!("no element {id:?} drawn"))
+            .top()
+    }
+
+    fn section_top(cx: &mut VisualTestContext, key: &str) -> Pixels {
+        top(cx, &format!("logs-section-{key}"))
+    }
+
+    fn scroll_by(cx: &mut VisualTestContext, dy: Pixels) {
+        crate::test_support::wheel(cx, "logs-details-scroll", dy);
+    }
+
+    /// Scrolls so that section `key`'s top is `below` under the top edge.
+    fn scroll_to(cx: &mut VisualTestContext, key: &str, below: Pixels) {
+        frame(cx);
+        let by = top(cx, "logs-details-scroll") + below - section_top(cx, key);
+        scroll_by(cx, by);
+    }
+
+    /// The first of `rows` that covers the top edge, and how far its top is above the edge.
+    fn row_at_the_edge(cx: &mut VisualTestContext, rows: &str) -> (usize, Pixels) {
+        let edge = top(cx, "logs-details-scroll");
+        (0..200)
+            .find_map(|i| {
+                let b = drawn(cx, &format!("{rows}-{i}"))?;
+                (b.top() <= edge && edge < b.bottom()).then(|| (i, edge - b.top()))
+            })
+            .expect("a row at the top edge")
+    }
+
+    fn focused(cx: &mut VisualTestContext, id: &str) -> bool {
+        cx.update(|window, _| {
+            window
+                .try_find(id.to_string())
+                .is_some_and(|e| e.focused() == Some(true))
+        })
+    }
+
+    fn tab_to(cx: &mut VisualTestContext, id: &str) {
+        for _ in 0..20 {
+            if focused(cx, id) {
+                return;
+            }
+            cx.simulate_keystrokes("tab");
+        }
+        panic!("Tab never reached {id}");
+    }
+
+    fn list_is_focused(view: &gpui_kit::Entity<LogsView>, cx: &mut VisualTestContext) -> bool {
+        let list = view.read_with(cx, |v, _| v.focus_handle());
+        cx.update(|window, _| list.is_focused(window))
+    }
+
+    fn expanded(cx: &mut VisualTestContext, id: &str) -> Option<bool> {
+        frame(cx);
+        cx.update(|window, _| window.find(id.to_string()).expanded())
+    }
+
+    /// `key` moves the selection one line down.
+    fn moves_the_selection(
+        view: &gpui_kit::Entity<LogsView>,
+        cx: &mut VisualTestContext,
+        key: &str,
+        after: &str,
+    ) {
+        let before = view.read_with(cx, |v, _| v.selected()).expect("selected");
+        cx.simulate_keystrokes(key);
+        settle(cx);
+        let now = view.read_with(cx, |v, _| v.selected());
+        assert_eq!(now, Some(before + 1), "{key} after {after}");
+    }
+
+    both_layouts! {
+        fn a_wheel_over_the_stack_moves_it_with_its_heading(cx, width) {
+            let (_view, cx) = open_with(cx, width, 1000., error_then_lines);
+            for (heading, rows) in [
+                ("details-section-stack", "details-stack"),
+                ("details-section-message", "details-line"),
+            ] {
+                if rows == "details-line" {
+                    scroll_to(cx, "message", px(200.));
+                }
+                let row_id = format!("{rows}-6");
+                let before = (top(cx, heading), top(cx, &row_id));
+                crate::test_support::wheel(cx, &format!("{rows}-2"), px(-100.));
+                let heading_moved = before.0 - top(cx, heading);
+                assert_eq!(heading_moved, px(100.), "{heading} moves with the wheel");
+                let row_moved = before.1 - top(cx, &row_id);
+                assert_eq!(row_moved, heading_moved, "{rows} moves with its heading");
+                let next = top(cx, &format!("{rows}-7"));
+                assert_eq!(next - top(cx, &row_id), row::LOG);
+            }
+        }
+    }
+
+    both_layouts! {
+        fn logs_sections_come_in_order_and_collapse(cx, width) {
+            let (_view, cx) = open_with(cx, width, 1000., error_then_lines);
+            let mut above = px(0.);
+            for (key, title) in SECTIONS {
+                let id = format!("details-section-{key}");
+                assert_eq!(label_of(cx, &id).as_deref(), Some(title));
+                assert_eq!(expanded(cx, &id), Some(true), "{key}");
+                assert!(top(cx, &id) > above, "{key} is in its place");
+                above = top(cx, &id);
+            }
+            let measure = |cx: &mut VisualTestContext| {
+                let height = drawn(cx, "logs-section-overview").unwrap().size.height;
+                (height, section_top(cx, "message") - section_top(cx, "overview"))
+            };
+            let before = measure(cx);
+            click(cx, "details-section-overview");
+            assert!(!present(cx, "details-time"), "only the heading is left");
+            assert_eq!(expanded(cx, "details-section-overview"), Some(false));
+            let after = measure(cx);
+            assert!(before.0 - after.0 > px(0.));
+            assert_eq!(before.1 - after.1, before.0 - after.0);
+
+            cx.simulate_keystrokes("j");
+            settle(cx);
+            for (key, _) in SECTIONS {
+                assert_eq!(
+                    present(cx, &format!("details-section-{key}")),
+                    !ERROR_ONLY.contains(&key),
+                    "{key} of a line without an error"
+                );
+            }
+            assert!(!present(cx, "details-time"), "it stays collapsed");
+            assert_eq!(label_of(cx, "details-line-0").as_deref(), Some("plain 1"));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn collapsing_a_section_in_logs_leaves_networks_open(cx: &mut TestAppContext) {
+        let (_view, cx) = open_with(cx, BESIDE, 1000., |w, run| {
+            error_then_lines(w, run);
+            crate::test_support::request(w, run, "GET", "http://a.com/x", Some(200), 0, Some(9));
+        });
+        click(cx, "details-section-overview");
+        assert!(!present(cx, "details-time"));
+        press(cx, "cmd-4", "ctrl-4");
+        frame(cx);
+        cx.update(|window, cx| window.click(("row", 0usize), cx));
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert!(present(cx, "net-overview-start"), "Network's is open");
+        press(cx, "cmd-5", "ctrl-5");
+        settle(cx);
+        // The way back clears the selection, and a pane without a record has no sections.
+        click(cx, "log-row-0");
+        settle(cx);
+        assert_eq!(
+            expanded(cx, "details-section-overview"),
+            Some(false),
+            "Logs' is still collapsed"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn an_error_without_a_widget_or_a_stack_shows_neither_section(cx: &mut TestAppContext) {
+        let (_view, cx) = open_with(cx, BESIDE, 1000., |w, run| {
+            let mut input = error_at(run, 0);
+            let error = input.error.as_mut().unwrap();
+            (error.widget, error.location) = (None, None);
+            error.stack.clear();
+            w.push_log(input);
+        });
+        assert!(present(cx, "details-section-summary"));
+        assert!(!present(cx, "details-section-widget"));
+        assert!(!present(cx, "details-section-stack"));
+    }
+
+    /// Exactly one heading is at the top edge, the pinned copy or the section's own, and it
+    /// names the section in view.
+    fn one_heading_at_the_edge(cx: &mut VisualTestContext, at: &str) {
+        let edge = top(cx, "logs-details-scroll");
+        let (key, title) = SECTIONS
+            .into_iter()
+            .rfind(|(key, _)| section_top(cx, key) <= edge)
+            .expect("a section covers the top edge");
+        let own = section_top(cx, key) == edge;
+        let pinned = drawn(cx, "logs-pinned");
+        assert_ne!(own, pinned.is_some_and(|b| b.top() == edge), "{at}");
+        if pinned.is_some() {
+            let toggle = cx.update(|window, _| {
+                let toggle = window.find("logs-pinned-toggle");
+                (toggle.label().map(str::to_string), toggle.expanded())
+            });
+            assert_eq!(toggle, (Some(title.to_string()), Some(true)), "{at}");
+        }
+    }
+
+    both_layouts! {
+        fn exactly_one_heading_is_at_the_top_edge(cx, width) {
+            let (_view, cx) = open_with(cx, width, 1000., error_then_lines);
+            let close = drawn(cx, "logs-details-close").unwrap();
+            assert!(drawn(cx, "logs-pinned").is_none(), "no copy at offset 0");
+            one_heading_at_the_edge(cx, "offset 0");
+            scroll_by(cx, px(-1.));
+            one_heading_at_the_edge(cx, "offset 1");
+            for (key, _) in SECTIONS {
+                scroll_to(cx, key, px(0.));
+                one_heading_at_the_edge(cx, key);
+            }
+            scroll_to(cx, "stack", px(-1_000.));
+            one_heading_at_the_edge(cx, "inside the stack");
+            scroll_by(cx, px(-1e6));
+            one_heading_at_the_edge(cx, "the end");
+            assert!(present(cx, "details-line-199"), "the last line shows");
+            assert_eq!(drawn(cx, "logs-details-close"), Some(close), "Close stays put");
+            assert!(top(cx, "logs-pinned") >= close.bottom());
+        }
+    }
+
+    both_layouts! {
+        fn the_next_heading_pushes_the_pinned_one_up(cx, width) {
+            let (_view, cx) = open_with(cx, width, 1000., error_then_lines);
+            scroll_to(cx, "message", px(60.));
+            let edge = top(cx, "logs-details-scroll");
+            let mut pushed = false;
+            for _ in 0..59 {
+                scroll_by(cx, px(-1.));
+                let pinned = drawn(cx, "logs-pinned").expect("Stack trace is pinned");
+                assert!(pinned.bottom() <= section_top(cx, "message"));
+                pushed |= pinned.top() < edge;
+            }
+            assert!(pushed, "the copy was pushed up");
+            scroll_by(cx, px(-1.));
+            assert_eq!(section_top(cx, "message"), edge, "Message took over");
+            assert!(drawn(cx, "logs-pinned").is_none());
+        }
+    }
+
+    both_layouts! {
+        fn collapsing_from_the_pinned_heading_keeps_it_at_the_top(cx, width) {
+            let (_view, cx) = open_with(cx, width, 1000., error_then_lines);
+            scroll_to(cx, "stack", px(0.));
+            let edge = top(cx, "logs-details-scroll");
+            let under = top(cx, "details-stack-0");
+            scroll_to(cx, "stack", -row::LOG * 100.);
+            click(cx, "logs-pinned-toggle");
+            frame(cx);
+            assert_eq!(expanded(cx, "details-section-stack"), Some(false));
+            assert_eq!(section_top(cx, "stack"), edge);
+            let bottom = drawn(cx, "logs-section-stack").unwrap().bottom();
+            assert_eq!(section_top(cx, "message"), bottom, "Message is right under it");
+            click(cx, "details-section-stack");
+            frame(cx);
+            assert_eq!(section_top(cx, "stack"), edge);
+            assert_eq!(top(cx, "details-stack-0"), under, "frame 0 is under it");
+            // A copy pushed part way up stays where it was when it collapses its section.
+            scroll_to(cx, "message", px(20.));
+            let pinned = top(cx, "logs-pinned");
+            assert!(pinned < edge, "pushed up");
+            click(cx, "logs-pinned-toggle");
+            frame(cx);
+            assert_eq!(section_top(cx, "stack"), pinned);
+        }
+    }
+
+    /// Collapses Related, scrolls into the stack and calls `change`; afterwards the details are
+    /// at the top and Related is still collapsed.
+    fn details_return_to_the_top(
+        cx: &mut VisualTestContext,
+        change: impl FnOnce(&mut VisualTestContext),
+    ) {
+        click(cx, "details-section-related");
+        scroll_to(cx, "stack", px(-1_000.));
+        assert!(drawn(cx, "logs-pinned").is_some());
+        change(cx);
+        settle(cx);
+        assert_eq!(section_top(cx, "overview"), top(cx, "logs-details-scroll"));
+        assert!(drawn(cx, "logs-pinned").is_none());
+        assert_eq!(expanded(cx, "details-section-related"), Some(false));
+    }
+
+    both_layouts! {
+        fn selecting_another_line_scrolls_the_details_to_the_top(cx, width) {
+            let (view, cx) = open_with(cx, width, 600., |w, run| {
+                w.push_log(error_at(run, 0));
+                w.push_log(error_at(run, 1_000));
+                w.push_log(record(run, 2_000, numbered("line", 200).join("\n")));
+            });
+            details_return_to_the_top(cx, |cx| cx.simulate_keystrokes("j"));
+            // The section at the top edge does not exist for the next line.
+            scroll_to(cx, "stack", px(-1_000.));
+            moves_the_selection(&view, cx, "j", "scrolling into the stack");
+            assert!(!present(cx, "details-section-stack"));
+            assert_eq!(section_top(cx, "overview"), top(cx, "logs-details-scroll"));
+        }
+    }
+
+    both_layouts! {
+        fn a_new_session_scrolls_the_details_to_the_top(cx, width) {
+            let (_view, cx, h, _w, _run) = open_live(cx, width, error_then_lines);
+            details_return_to_the_top(cx, |cx| {
+                // The new session's first line has the same id as the old one's.
+                let (mut w2, run2) = writer();
+                error_then_lines(&mut w2, run2);
+                h.snaps.send(w2.publish()).unwrap();
+                settle(cx);
+                click(cx, "log-row-0");
+            });
+        }
+    }
+
+    both_layouts! {
+        fn a_line_arriving_in_a_live_related_section_keeps_the_view_still(cx, width) {
+            let (_view, cx, h, mut w, run) = open_live(cx, width, error_then_lines);
+            // Requests in flight at the selected line each add a row to Related.
+            let mut arrive = |cx: &mut VisualTestContext, i: u64| {
+                let before = drawn(cx, "logs-section-related").unwrap().size.height;
+                let url = format!("http://a.com/{i}");
+                crate::test_support::request(&mut w, run, "GET", &url, None, 4_000 + i, None);
+                w.push_log(record(run, 9_000 + i, "another line".to_string()));
+                h.snaps.send(w.publish()).unwrap();
+                cx.run_until_parked();
+                cx.executor().advance_clock(std::time::Duration::from_millis(300));
+                cx.run_until_parked();
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+                let after = drawn(cx, "logs-section-related").unwrap().size.height;
+                assert!(after > before, "request {i} arrived");
+            };
+            arrive(cx, 0);
+            assert_eq!(section_top(cx, "overview"), top(cx, "logs-details-scroll"));
+            for (i, (key, rows)) in [("stack", "details-stack"), ("message", "details-line")]
+                .into_iter()
+                .enumerate()
+            {
+                scroll_to(cx, key, px(-1_010.));
+                let before = row_at_the_edge(cx, rows);
+                arrive(cx, 1 + i as u64);
+                assert_eq!(row_at_the_edge(cx, rows), before);
+            }
+            // The next heading is right under the edge.
+            scroll_to(cx, "stack", px(5.));
+            arrive(cx, 3);
+            assert_eq!(section_top(cx, "stack"), top(cx, "logs-details-scroll") + px(5.));
+        }
+    }
+
+    both_layouts! {
+        fn tab_from_the_list_reaches_every_heading_in_order(cx, width) {
+            let (_view, cx) = open_with(cx, width, 600., error_then_lines);
+            for id in ["logs-copy-text", "logs-copy-json", "logs-details-close"] {
+                cx.simulate_keystrokes("tab");
+                assert!(focused(cx, id), "the next Tab stop is {id}");
+            }
+            for (key, _) in SECTIONS {
+                cx.simulate_keystrokes("tab");
+                let id = format!("details-section-{key}");
+                assert!(focused(cx, &id), "the next Tab stop is {id}");
+                // The frame the Tab causes shows the heading, under no pinned copy.
+                let area = drawn(cx, "logs-details-scroll").unwrap();
+                let covered = drawn(cx, "logs-pinned").map_or(area.top(), |b| b.bottom());
+                let heading = drawn(cx, &id).unwrap();
+                assert!(section_top(cx, key) >= covered, "{key} is covered");
+                assert!(heading.bottom() <= area.bottom(), "{key} is below the view");
+            }
+            cx.simulate_keystrokes("tab");
+            // The overlay keeps the focus in itself; beside the list it moves on.
+            assert_eq!(focused(cx, "logs-copy-text"), width == OVER);
+            assert!(!focused(cx, "details-section-message"));
+        }
+    }
+
+    both_layouts! {
+        fn enter_and_space_toggle_a_focused_heading(cx, width) {
+            let (_view, cx) = open_with(cx, width, 1000., error_then_lines);
+            tab_to(cx, "details-section-overview");
+            for (key, open) in [("enter", false), ("space", true)] {
+                cx.update(|window, cx| window.press(key, cx));
+                settle(cx);
+                assert_eq!(expanded(cx, "details-section-overview"), Some(open), "{key}");
+                assert_eq!(present(cx, "details-time"), open, "{key}");
+                assert!(focused(cx, "details-section-overview"), "{key} keeps the focus");
+            }
+        }
+    }
+
+    both_layouts! {
+        fn escape_on_a_heading_closes_the_details_and_focuses_the_list(cx, width) {
+            let (view, cx) = open_with(cx, width, 1000., error_then_lines);
+            tab_to(cx, "details-section-stack");
+            cx.simulate_keystrokes("escape");
+            settle(cx);
+            assert!(!present(cx, "logs-details"), "the details closed");
+            assert!(list_is_focused(&view, cx));
+            moves_the_selection(&view, cx, "j", "Esc on a heading");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_focused_heading_keeps_focus_across_the_layout_switch(cx: &mut TestAppContext) {
+        let (_view, cx) = open_with(cx, BESIDE, 1000., error_then_lines);
+        tab_to(cx, "details-section-stack");
+        for width in [OVER, BESIDE] {
+            cx.simulate_resize(size(px(width), px(1000.)));
+            settle(cx);
+            assert_eq!(present(cx, "logs-details-overlay"), width == OVER);
+            assert!(focused(cx, "details-section-stack"), "at {width}");
+        }
+    }
+
+    /// `j` moves the selection and a tool shortcut leaves Logs.
+    fn keys_work(view: &gpui_kit::Entity<LogsView>, cx: &mut VisualTestContext, after: &str) {
+        moves_the_selection(view, cx, "j", after);
+        press(cx, "cmd-4", "ctrl-4");
+        assert!(!present(cx, "logs-list"), "Cmd-4 leaves Logs after {after}");
+    }
+
+    both_layouts! {
+        fn keys_work_after_the_palette_leaves_the_focused_error_section(cx, width) {
+            let (view, cx) = open_with(cx, width, 1000., error_then_lines);
+            tab_to(cx, "details-section-stack");
+            press(cx, "cmd-k", "ctrl-k");
+            settle(cx);
+            cx.simulate_input("Next Row");
+            settle(cx);
+            cx.simulate_keystrokes("enter");
+            settle(cx);
+            assert_eq!(view.read_with(cx, |v, _| v.selected()), Some(1));
+            assert!(!present(cx, "details-section-stack"));
+            keys_work(&view, cx, "the palette opened another line");
+        }
+    }
+
+    both_layouts! {
+        fn keys_work_when_an_error_section_is_focused_and_gone_in_one_frame(cx, width) {
+            let (view, cx) = open_with(cx, width, 1000., error_then_lines);
+            tab_to(cx, "details-section-widget");
+            cx.update(|window, cx| {
+                // The next Tab stop is Stack trace; no frame is drawn with it focused.
+                window.focus_next(cx);
+                view.update(cx, |v, cx| v.select_next(cx));
+            });
+            settle(cx);
+            assert!(!present(cx, "details-section-stack"));
+            keys_work(&view, cx, "the section was focused and gone at once");
+        }
+    }
+
+    both_layouts! {
+        fn keys_work_after_the_selection_clears_under_a_focused_heading(cx, width) {
+            let (view, cx) = open_with(cx, width, 1000., error_then_lines);
+            tab_to(cx, "details-section-message");
+            press(cx, "cmd-[", "ctrl-[");
+            settle(cx);
+            assert_eq!(view.read_with(cx, |v, _| v.selected()), None);
+            assert_eq!(present(cx, "logs-details"), width == BESIDE);
+            assert!(list_is_focused(&view, cx));
+            cx.simulate_keystrokes("j");
+            settle(cx);
+            assert!(view.read_with(cx, |v, _| v.selected()).is_some());
+        }
+    }
+
+    both_layouts! {
+        fn a_click_in_the_details_keeps_the_list_focused(cx, width) {
+            let (view, cx) = open_with(cx, width, 1000., |w, run| {
+                for i in 0..20 {
+                    w.push_log(record(run, i * 1_000, format!("plain {i}")));
+                }
+            });
+            for target in ["details-time", "details-section-overview", "details-line-0"] {
+                for key in ["down", "j"] {
+                    let open = present(cx, "details-time");
+                    click(cx, target);
+                    assert!(list_is_focused(&view, cx), "after a click on {target}");
+                    assert_eq!(
+                        present(cx, "details-time") != open,
+                        target == "details-section-overview",
+                        "only the heading's click toggles its section"
+                    );
+                    moves_the_selection(&view, cx, key, target);
+                    let shown = view.read_with(cx, |v, _| v.selected()).unwrap();
+                    assert_eq!(label_of(cx, "details-line-0"), Some(format!("plain {shown}")));
+                }
+            }
+            let at = drawn(cx, "details-time").unwrap().center();
+            let (button, none) = (MouseButton::Right, gpui_kit::Modifiers::none());
+            cx.simulate_mouse_down(at, button, none);
+            cx.simulate_mouse_up(at, button, none);
+            assert!(list_is_focused(&view, cx), "after a right click");
+        }
+    }
+
+    /// Rows built by one frame, and the most the scroll area's height allows.
+    fn lines_in_a_frame(cx: &mut VisualTestContext) -> (usize, usize) {
+        LINES.with(|c| c.set(0));
+        cx.update(|window, cx| window.render_frame(cx));
+        let viewport = drawn(cx, "logs-details-scroll").unwrap().size.height;
+        let bound = 2 * (viewport / row::LOG).ceil() as usize;
+        (LINES.with(|c| c.get()), bound)
+    }
+
+    #[gpui_kit::test]
+    fn a_one_mebibyte_message_builds_only_visible_lines(cx: &mut TestAppContext) {
+        const MIB: usize = 1 << 20;
+        let min = layout::WINDOW_MIN;
+        for (width, height) in [(min.width.into(), min.height.into()), (1800., 1000.)] {
+            let (view, cx) = open_with(cx, width, height, |w, run| {
+                w.push_log(LogInput {
+                    text: "\n".repeat(MIB),
+                    ..error_at(run, 0)
+                });
+            });
+            let count = view.read_with(cx, |v, _| v.details_lines());
+            assert!(count >= MIB, "{count} lines");
+            let check = |cx: &mut VisualTestContext, at: &str| {
+                let (built, bound) = lines_in_a_frame(cx);
+                assert!(built > 0 && built <= bound, "{built} lines {at}, {width}");
+                let found = (0..400)
+                    .filter(|i| drawn(cx, &format!("details-line-{i}")).is_some())
+                    .count();
+                (built, found)
+            };
+            // The heading's hand-over from Stack trace.
+            scroll_to(cx, "message", px(20.));
+            check(cx, "while it takes over");
+            scroll_to(cx, "message", px(0.));
+            let (built, found) = check(cx, "at the top");
+            assert_eq!(found, built, "the lines built are the ones found");
+            scroll_by(cx, -row::LOG * (count / 2) as f32);
+            assert_eq!(check(cx, "in the middle").1, 0);
+            scroll_by(cx, px(-1e9));
+            assert_eq!(check(cx, "at the end").1, 0);
+            assert!(present(cx, &format!("details-line-{}", count - 1)));
+
+            cx.update(|window, cx| window.click("logs-pinned-toggle", cx));
+            let (built, bound) = lines_in_a_frame(cx);
+            assert!(built <= bound, "{built} lines on the collapse frame");
+            assert!(!present(cx, "details-line-0"), "it collapsed");
+            cx.update(|window, cx| window.click("details-section-message", cx));
+            check(cx, "on the expand frame");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_the_details_rebuilds_no_chrome(cx: &mut TestAppContext) {
+        use crate::perf::{Counter, snapshot as renders};
+        let (_view, cx) = open_with(cx, BESIDE, 1000., error_then_lines);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let start = section_top(cx, "overview");
+        let before = renders();
+        for _ in 0..6 {
+            scroll_by(cx, px(-30.));
+        }
+        let after = renders();
+        assert_eq!(start - section_top(cx, "overview"), px(180.));
+        for part in [
+            Counter::LogsToolbar,
+            Counter::TitleBar,
+            Counter::Sidebar,
+            Counter::Strip,
+        ] {
+            let rebuilt = after[part as usize] - before[part as usize];
+            assert_eq!(rebuilt, 0, "{} rebuilt while scrolling", part.name());
+        }
+    }
+
+    #[gpui_kit::test]
+    fn long_message_lines_are_cut_to_one_row(cx: &mut TestAppContext) {
+        let text = "x".repeat(5_000);
+        let (_view, cx) = open_with(cx, BESIDE, 1000., |w, run| {
+            w.push_log(record(run, 0, text.clone()));
+        });
+        let line = drawn(cx, "details-line-0").unwrap();
+        assert_eq!(line.size.height, row::LOG);
+        assert!(line.right() <= drawn(cx, "logs-details-scroll").unwrap().right());
+        assert!(!present(cx, "details-line-1"));
+        let shown = label_of(cx, "details-line-0").unwrap();
+        assert_eq!(shown.len(), super::super::model::DETAILS_LINE_MAX_CHARS);
+        click(cx, "logs-copy-text");
+        assert_eq!(clipboard(cx), Some(text), "Copy copies the whole line");
+    }
+
+    #[gpui_kit::test]
+    fn a_search_highlights_its_matches_in_the_message(cx: &mut TestAppContext) {
+        let (view, cx) = open_with(cx, BESIDE, 1000., |w, run| {
+            w.push_log(record(run, 0, "first\nneedle here".to_string()));
+        });
+        // What is painted behind the text of a line.
+        let painted = |cx: &mut VisualTestContext, id: &str| {
+            let line = drawn(cx, id).unwrap();
+            cx.update(|window, _| {
+                let scale = window.scale_factor();
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .map(|q| q.bounds.map(|v| px(v.0 / scale)))
+                    .filter(|b| line.contains(&b.center()) && b.size.width < line.size.width)
+                    .count()
+            })
+        };
+        assert_eq!(painted(cx, "details-line-1"), 0);
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.set_search("needle", false, window, cx));
+        });
+        settle(cx);
+        assert_eq!(painted(cx, "details-line-0"), 0);
+        assert_eq!(painted(cx, "details-line-1"), 1);
     }
 }

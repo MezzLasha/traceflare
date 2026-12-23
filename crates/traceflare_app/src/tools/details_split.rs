@@ -509,7 +509,12 @@ mod tests {
                     "net-sec-timing",
                     "net-sec-related",
                 ],
-                Case::Logs | Case::Performance => &[],
+                Case::Logs => &[
+                    "details-section-overview",
+                    "details-section-related",
+                    "details-section-message",
+                ],
+                Case::Performance => &[],
             };
             self.controls().iter().chain(headings).copied().collect()
         }

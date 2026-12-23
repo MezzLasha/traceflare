@@ -197,6 +197,7 @@ impl NetworkView {
                 overlay: "net-details-overlay",
             },
             layout::NET_LIST_MIN,
+            window,
             cx,
         );
         Self {

@@ -81,10 +81,10 @@ In `tools/details_split.rs` `mod tests`, each over the three tools from one tabl
 Close id, list focus handle), plus the pinning assertions in `tokens.rs`:
 
 - `layout_switches_where_the_list_floor_and_the_narrowest_pane_fit` (unit, R1): `layout_for` at floor + `DETAILS_MIN`
-  minus 1, exact and plus 1 for each floor token; window switch widths 1128, 1029 and 960.
-- `each_tool_switches_layout_at_its_window_width` (R1): Network 1127 and 1128, Performance 1028 and 1029, Logs 960.
+  minus 1, exact and plus 1 for each floor token; window switch widths 1128, 1160 and 960.
+- `each_tool_switches_layout_at_its_window_width` (R1): Network 1127 and 1128, Performance 1159 and 1160, Logs 960.
   1280 x 800 is side by side in all three.
-- `the_overlay_covers_the_body_and_stays_on_screen` (R2, R6): Network 960 and 1127, Performance 960 and 1028; overlay
+- `the_overlay_covers_the_body_and_stays_on_screen` (R2, R6): Network 960 and 1127, Performance 960 and 1159; overlay
   bounds equal `<tool>-body` bounds; pane and Close right edges at or left of the viewport.
 - `crossing_the_switch_width_changes_only_the_layout` (R7): selection, `details_open()`, pane id and list scroll offset
   unchanged across a resize both ways.
@@ -129,14 +129,14 @@ By hand on macOS: with System Settings > Accessibility > Display > Reduce motion
 In `tools/details_split.rs` `mod tests`, each over the three tools:
 
 - `the_divider_stops_at_its_limits` (R3): drag far left, far right, far left again in windows 960, 1100, 1280, 1600 and
-  1800 wherever the tool is side by side (Network from 1280, Performance from 1100, Logs at all five). Pane 280 to 640,
+  1800 wherever the tool is side by side (Network and Performance from 1280, Logs at all five). Pane 280 to 640,
   list at or above its floor token, the pane's left edge where the drag stopped.
 - `the_remembered_width_is_never_inflated` (R4): far-left drag at 1400 (Network and Performance also at 1800), resize
-  to Logs 960, Network 1128, Performance 1029, resize back. The pane returns to the width at the end of the drag.
+  to Logs 960, Network 1128, Performance 1160, resize back. The pane returns to the width at the end of the drag.
 - `the_pane_keeps_its_width_across_the_switch` (R7): set a width, resize into the overlay and back, same width.
 - `nothing_is_off_screen_after_drags_and_resizes` (R2): after the sequences above, pane, list and Close right edges at
   or left of the viewport.
-- `the_frames_table_shows_every_column_at_its_floor` (spec §7): Performance at window 1029, list at
+- `the_frames_table_shows_every_column_at_its_floor` (spec §7): Performance at window 1160, list at
   `FRAMES_LIST_MIN`, sideways scroll maximum 0.
 
 ```

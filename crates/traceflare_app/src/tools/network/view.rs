@@ -2723,15 +2723,184 @@ mod tests {
     #[gpui_kit::test]
     fn the_line_at_the_top_survives_the_switch_to_the_overlay(cx: &mut TestAppContext) {
         use gpui_kit::{px, size};
-        let cx = open_tall(cx, &numbered(2_000), 1280., 1000.);
+        let long = "word ".repeat(30);
+        let text = numbered(2_000);
+        let snap = snapshot(|w, run| {
+            let id = put(w, run, 0, |u| {
+                u.response_headers = (0..30)
+                    .map(|i| (format!("x-header-{i}"), vec![long.clone()]))
+                    .collect();
+            });
+            w.set_body_state(id, BodyKind::Response, body(&text, text.len() as u64));
+        });
+        let (_shell, _view, cx) = open_details_over(cx, snap, 0);
+        cx.simulate_resize(size(px(1280.), px(1000.)));
+        cx.run_until_parked();
+        frame(cx);
         scroll_to(cx, "response-body", px(-12_345.));
         let before = line_at_the_edge(cx, 0..2_000);
+        let headers = |cx: &mut VisualTestContext| {
+            drawn(cx, "net-section-response-headers")
+                .expect("drawn")
+                .size
+                .height
+        };
+        let tall = headers(cx);
         for width in [960., 1280.] {
             cx.simulate_resize(size(px(width), px(1000.)));
             cx.run_until_parked();
             cx.update(|window, cx| window.draw(cx).clear(cx));
+            if width == 960. {
+                assert!(headers(cx) < tall, "the headers rewrapped in the overlay");
+            }
             assert_eq!(line_at_the_edge(cx, 0..2_000), before, "at {width}");
         }
+    }
+
+    /// Network on one request, connected, whose Response body is `initial`, with the details
+    /// scrolled to the end and the Response body heading on screen.
+    fn at_the_end_with(
+        cx: &mut TestAppContext,
+        initial: BodyState,
+    ) -> (
+        gpui_kit::Entity<NetworkView>,
+        &mut VisualTestContext,
+        crate::test_support::FakeHandle,
+        traceflare_store::SessionWriter,
+        RunId,
+    ) {
+        use gpui_kit::{px, size};
+        let (_shell, view, cx, h, w, run) = connected_with(cx, |w, run| {
+            let id = put(w, run, 0, |u| {
+                u.events = (0..8)
+                    .map(|i| (format!("Event {i}"), SessionTime(i * MS)))
+                    .collect();
+            });
+            w.set_body_state(id, BodyKind::Response, initial);
+        });
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        cx.run_until_parked();
+        frame(cx);
+        scroll_by(cx, px(-1e6));
+        (view, cx, h, w, run)
+    }
+
+    /// Loads the full body from where `at_the_end_with` left the details; on every frame until
+    /// the new preview lands, the Response body heading stays where it was on screen. Returns
+    /// how many frames still showed the earlier content.
+    fn load_full_keeps_the_heading(
+        view: &gpui_kit::Entity<NetworkView>,
+        cx: &mut VisualTestContext,
+        h: &crate::test_support::FakeHandle,
+        w: &mut traceflare_store::SessionWriter,
+        run: RunId,
+        earlier: &str,
+    ) -> usize {
+        let below = |cx: &mut VisualTestContext| {
+            drawn_top(cx, "net-section-response-body") - drawn_top(cx, "net-details-scroll")
+        };
+        let before = below(cx);
+        assert!(before >= gpui_kit::px(0.), "the heading is on screen");
+        view.update(cx, |v, cx| v.load_full_selected(cx));
+        let id = EntryId { run, seq: 0 };
+        w.store_full_body(id, BodyKind::Response, numbered(3_000));
+        h.snaps.send(w.publish()).unwrap();
+        let mut stale = 0;
+        loop {
+            let more = cx.executor().tick();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(below(cx), before, "the heading kept its place");
+            if drawn(cx, earlier).is_some() && drawn(cx, "net-load-full").is_some() {
+                stale += 1;
+                // The waiting button starts no second load.
+                cx.update(|window, cx| window.click("net-load-full", cx));
+            }
+            if !more {
+                break;
+            }
+        }
+        assert!(
+            drawn(cx, earlier).is_none(),
+            "the new body shows in the end"
+        );
+        let loads = h
+            .commands()
+            .iter()
+            .filter(|c| c.starts_with("load_full_body"))
+            .count();
+        assert_eq!(loads, 1, "one load");
+        stale
+    }
+
+    #[gpui_kit::test]
+    fn loading_a_body_too_large_to_copy_keeps_its_heading_in_place(cx: &mut TestAppContext) {
+        let (view, cx, h, mut w, run) = at_the_end_with(cx, BodyState::TooLarge { len: 5 << 20 });
+        let stale = load_full_keeps_the_heading(&view, cx, &h, &mut w, run, "net-body-too-large");
+        assert!(stale > 0, "the message stayed while the preview rendered");
+    }
+
+    #[gpui_kit::test]
+    fn loading_a_short_cut_body_keeps_its_heading_in_place(cx: &mut TestAppContext) {
+        let cut = body(b"{\"a\":[1,2,3,4,5,6,7,8,9", 30_000);
+        let (view, cx, h, mut w, run) = at_the_end_with(cx, cut);
+        let stale = load_full_keeps_the_heading(&view, cx, &h, &mut w, run, "net-body-truncated");
+        assert!(stale > 0, "the notice stayed while the preview rendered");
+    }
+
+    #[gpui_kit::test]
+    fn a_body_gone_after_a_load_shows_that_at_once(cx: &mut TestAppContext) {
+        let (view, cx, h, mut w, run) = at_the_end_with(cx, BodyState::TooLarge { len: 5 << 20 });
+        view.update(cx, |v, cx| v.load_full_selected(cx));
+        let reason = "The app closed.".to_string();
+        w.set_body_state(
+            EntryId { run, seq: 0 },
+            BodyKind::Response,
+            BodyState::Unavailable {
+                reason: reason.clone(),
+            },
+        );
+        h.snaps.send(w.publish()).unwrap();
+        cx.run_until_parked();
+        assert!(!present(cx, "net-body-too-large"));
+        assert_eq!(text_of(cx, "net-body-unavailable"), Some(reason));
+    }
+
+    #[gpui_kit::test]
+    fn headers_arriving_above_the_next_heading_keep_it_in_place(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let text = numbered(500);
+        let (_shell, _view, cx, h, mut w, run) = connected_with(cx, |w, run| {
+            let id = put(w, run, 0, |u| {
+                u.end = None;
+                u.response_headers = Vec::new();
+                u.events = (0..40)
+                    .map(|i| (format!("Event {i}"), SessionTime(i * MS)))
+                    .collect();
+            });
+            w.set_body_state(id, BodyKind::Response, body(&text, text.len() as u64));
+        });
+        cx.simulate_resize(size(px(1280.), px(700.)));
+        cx.run_until_parked();
+        frame(cx);
+        scroll_to(cx, "request-body", px(5.));
+        let edge = drawn_top(cx, "net-details-scroll");
+        assert!(
+            drawn(cx, "net-pinned").is_some(),
+            "Response headers is pinned"
+        );
+        put(&mut w, run, 0, |u| {
+            u.response_headers = (0..80)
+                .map(|i| (format!("x-{i}"), vec!["v".into()]))
+                .collect();
+        });
+        h.snaps.send(w.publish()).unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            present(cx, "net-response-headers-79"),
+            "the headers arrived"
+        );
+        assert_eq!(drawn_top(cx, "net-section-request-body") - edge, px(5.));
     }
 
     #[gpui_kit::test]
@@ -2845,7 +3014,7 @@ mod tests {
                     .try_find(line_id(400))
                     .and_then(|e| e.label().map(str::to_string))
             });
-            if drawn(cx, "net-body-truncated").is_none() && new.as_deref() == Some("line 400") {
+            if drawn(cx, "net-load-full-spinner").is_some() && new.as_deref() == Some("line 400") {
                 handover += 1;
             }
             if !more {

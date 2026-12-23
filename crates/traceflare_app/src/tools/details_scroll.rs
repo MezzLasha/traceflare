@@ -62,8 +62,8 @@ struct Frame {
     geometry: Vec<SectionBox>,
     /// An offset asked for since the last prepaint.
     pending: Option<Target>,
-    /// The section the pinned heading showed, and its y below the top edge.
-    pinned: Option<(&'static str, Pixels)>,
+    /// The section the pinned heading showed, its y below the top edge, and its height.
+    pinned: Option<(&'static str, Pixels, Pixels)>,
 }
 
 /// A section's place in the scrolled content, where 0 is the top of the first section.
@@ -80,7 +80,8 @@ struct SectionBox {
 #[derive(Clone, Copy)]
 enum Anchor {
     Start,
-    /// The edge is `px` below the section's top.
+    /// The edge is `px` below the section's top; above it when the section's heading is the
+    /// next one, pushing the pinned copy.
     Section {
         key: &'static str,
         px: Pixels,
@@ -105,16 +106,17 @@ enum Target {
 }
 
 impl Anchor {
-    /// The anchor of the top edge `edge` in `boxes`.
-    fn at(boxes: &[SectionBox], edge: Pixels) -> Self {
-        let Some(b) = boxes
+    /// The anchor of the top edge `edge` in `boxes`, with `pinned` the height of the pinned
+    /// copy if one showed.
+    fn at(boxes: &[SectionBox], edge: Pixels, pinned: Option<Pixels>) -> Self {
+        let Some(k) = boxes
             .iter()
-            .rev()
-            .find(|b| b.top <= edge)
+            .rposition(|b| b.top <= edge)
             .filter(|_| edge > Pixels::ZERO)
         else {
             return Anchor::Start;
         };
+        let b = &boxes[k];
         if let Some((top, count)) = b.lines {
             let into = (edge - top).to_f64();
             let line = (into / row::LOG.to_f64()).floor();
@@ -126,6 +128,12 @@ impl Anchor {
                 };
             }
         }
+        // The next heading is in view right under the edge, so it, not the end of the section
+        // above it, is what the user sees there.
+        let next = boxes
+            .get(k + 1)
+            .filter(|n| pinned.is_some_and(|h| n.top - edge < h));
+        let b = next.unwrap_or(b);
         Anchor::Section {
             key: b.key,
             px: edge - b.top,
@@ -138,7 +146,7 @@ impl Anchor {
         match self {
             Anchor::Start => Pixels::ZERO,
             Anchor::Section { key, px: at } => {
-                find(key).map_or(Pixels::ZERO, |b| b.top + at.min(b.height).max(Pixels::ZERO))
+                find(key).map_or(Pixels::ZERO, |b| b.top + at.min(b.height))
             }
             Anchor::Line { key, line, px: at } => {
                 find(key).map_or(Pixels::ZERO, |b| match b.lines {
@@ -199,7 +207,7 @@ impl ScrollState {
         }
         let mut frame = self.frame.borrow_mut();
         let at = match (slot, frame.pinned) {
-            (Slot::Pinned, Some((pinned, y))) if pinned == key => Some(y),
+            (Slot::Pinned, Some((pinned, y, _))) if pinned == key => Some(y),
             _ => frame
                 .geometry
                 .iter()
@@ -490,17 +498,17 @@ impl Element for DetailsScroll {
         {
             let mut frame = self.frame.borrow_mut();
             let offset = self.handle.offset();
+            let anchor =
+                |frame: &Frame| Anchor::at(&frame.geometry, -offset.y, frame.pinned.map(|p| p.2));
             let edge = match frame.pending.take() {
                 Some(Target::Top) => Some(Pixels::ZERO),
                 Some(Target::Keep { key, at }) => boxes
                     .iter()
                     .find(|b| b.key == key)
                     .map(|b| b.top - at)
-                    .or_else(|| Some(Anchor::at(&frame.geometry, -offset.y).edge(&boxes))),
+                    .or_else(|| Some(anchor(&frame).edge(&boxes))),
                 // A wheel step leaves the boxes as they were and the offset to GPUI.
-                None if boxes != frame.geometry => {
-                    Some(Anchor::at(&frame.geometry, -offset.y).edge(&boxes))
-                }
+                None if boxes != frame.geometry => Some(anchor(&frame).edge(&boxes)),
                 None => None,
             };
             if let Some(edge) = edge {
@@ -533,7 +541,7 @@ impl Element for DetailsScroll {
         window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
             pinned.prepaint_at(point(area.left(), area.top() + y), window, cx);
         });
-        self.frame.borrow_mut().pinned = Some((key, y));
+        self.frame.borrow_mut().pinned = Some((key, y, height));
         Some(pinned)
     }
 

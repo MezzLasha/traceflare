@@ -13,6 +13,7 @@ use crate::facet::Facet;
 use crate::nav::{EntryId, SessionTime, TimeRange};
 use crate::session_model::SessionModel;
 use crate::shell::strip::session_span;
+use crate::tools::details_split::{DetailsSplit, Layout, SplitIds};
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Size;
@@ -29,7 +30,7 @@ use traceflare_store::net::StatusClass;
 use traceflare_store::net_query::{
     ClassSet, MethodSet, NetFilter, NetTab, count_requests, filter_requests,
 };
-use traceflare_ui::tokens::{motion, row};
+use traceflare_ui::tokens::{layout, motion, row};
 
 /// What the Network table tells the shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +119,8 @@ pub struct NetworkView {
     pub(super) selected: Option<u32>,
     /// The details pane and what it caches.
     pub(super) details: DetailsState,
+    /// The list beside the details pane, or the pane over the list.
+    pub(super) split: DetailsSplit,
     /// A selection from the location, waiting for the filter result it depends on.
     pending: Option<EntryId>,
     applied: Option<Key>,
@@ -187,6 +190,15 @@ impl NetworkView {
             facet.also_observe(&input, fcx);
             facet
         });
+        let split = DetailsSplit::new(
+            SplitIds {
+                split: "net-split",
+                body: "net-body",
+                overlay: "net-details-overlay",
+            },
+            layout::NET_LIST_MIN,
+            cx,
+        );
         Self {
             session,
             filter: NetFilter::default(),
@@ -198,6 +210,7 @@ impl NetworkView {
             table,
             selected: None,
             details: DetailsState::new(),
+            split,
             pending: None,
             applied: None,
             active: false,
@@ -773,11 +786,14 @@ impl Render for NetworkView {
                 )
                 .into_any_element()
         };
-        let content = if self.details.open && !self.filtered.is_empty() {
-            self.with_details(body, cx)
-        } else {
-            body
-        };
+        // Over the list, the pane shows nothing until a request is selected.
+        let pane = (self.details.open
+            && !self.filtered.is_empty()
+            && (self.selected.is_some() || self.split.layout(window) == Layout::SideBySide))
+            .then(|| self.render_details(cx));
+        let content = self
+            .split
+            .render(body, &self.focus_handle(cx), pane, window, cx);
         div()
             .size_full()
             .flex()

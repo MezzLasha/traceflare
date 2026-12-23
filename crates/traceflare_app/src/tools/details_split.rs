@@ -1,0 +1,1276 @@
+//! A list beside a details pane the user can resize, or the pane over the list when the two do
+//! not fit. Network, Logs and Performance each own one.
+//!
+//! The layout is chosen while the view renders, from the window's width minus how much of that
+//! width the tool body does not use. That inset is measured at the last prepaint, so a window
+//! resize picks the right layout in its first frame instead of one frame later.
+
+use gpui_kit::Animation;
+use gpui_kit::base::FocusTrapElement as _;
+use gpui_kit::base::animation::cubic_bezier;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::resizable::{ResizableState, h_resizable, resizable_panel};
+use gpui_kit::{
+    AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Styled as _,
+    TestSupportExt as _, Window, canvas, div,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use traceflare_ui::tokens::{layout, motion};
+
+gpui_kit::actions!(details_split, [OverlayTab, OverlayTabPrev]);
+
+const COVERED_BODY: &str = "DetailsCoveredBody";
+
+pub(crate) fn overlay_tab_bindings() -> [KeyBinding; 2] {
+    [
+        KeyBinding::new("tab", OverlayTab, Some(COVERED_BODY)),
+        KeyBinding::new("shift-tab", OverlayTabPrev, Some(COVERED_BODY)),
+    ]
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The overlay fade's progress the last time it was built.
+    pub(crate) static FADE: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// Ids of one tool's split. Static, so a render allocates nothing.
+#[derive(Clone, Copy)]
+pub(crate) struct SplitIds {
+    /// The resizable group beside the list.
+    pub split: &'static str,
+    /// The area the list, the pane and the overlay share.
+    pub body: &'static str,
+    /// The pane laid over the list.
+    pub overlay: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Layout {
+    SideBySide,
+    Overlay,
+}
+
+/// Side by side when `body` holds the list at its `floor` plus the narrowest pane.
+pub(crate) fn layout_for(body: Pixels, floor: Pixels) -> Layout {
+    if body >= floor + layout::DETAILS_MIN {
+        Layout::SideBySide
+    } else {
+        Layout::Overlay
+    }
+}
+
+/// A list beside a details pane the user can resize, or the pane over the list when the two do
+/// not fit.
+pub(crate) struct DetailsSplit {
+    ids: SplitIds,
+    /// The narrowest the list may be beside the pane.
+    floor: Pixels,
+    /// Drives the divider, and keeps the pane's width while the pane is closed.
+    state: Entity<ResizableState>,
+    /// Window width minus body width, measured at the last prepaint; `None` before the first.
+    inset: Rc<Cell<Option<Pixels>>>,
+    // gpui-base registers a weak handle. Give each layout its own focus scope so the overlay
+    // registration cannot follow the pane into the split.
+    pane_focus: RefCell<Option<(Layout, FocusHandle)>>,
+    overlay_end: FocusHandle,
+    header_buttons: RefCell<HashMap<&'static str, FocusHandle>>,
+}
+
+impl DetailsSplit {
+    pub fn new<V: 'static>(ids: SplitIds, floor: Pixels, cx: &mut Context<V>) -> Self {
+        Self {
+            ids,
+            floor,
+            state: cx.new(|_| ResizableState::default()),
+            inset: Rc::new(Cell::new(None)),
+            pane_focus: RefCell::new(None),
+            overlay_end: cx.focus_handle().tab_index(isize::MAX).tab_stop(false),
+            header_buttons: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn header_button(&self, id: &'static str, cx: &App) -> Button {
+        let mut handles = self.header_buttons.borrow_mut();
+        let focus = handles.entry(id).or_insert_with(|| cx.focus_handle());
+        Button::new(id).track_focus(focus)
+    }
+
+    /// The layout this frame uses. A caller asks before it builds a placeholder pane.
+    pub fn layout(&self, window: &Window) -> Layout {
+        layout_at(self.inset.get(), window.viewport_size().width, self.floor)
+    }
+
+    /// `list` alone, beside `pane`, or under `pane`, by [`Self::layout`]. If the pane holds focus,
+    /// a layout switch keeps it on the same header button or moves it to the new pane container.
+    /// Closing moves it to `list_focus`.
+    pub fn render<V: 'static>(
+        &self,
+        list: AnyElement,
+        list_focus: &FocusHandle,
+        pane: Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> AnyElement {
+        let layout = self.layout(window);
+        let mut pane_focus = self.pane_focus.borrow_mut();
+        let previous_layout = pane_focus.as_ref().map(|(layout, _)| *layout);
+        let next_layout = pane.is_some().then_some(layout);
+        if previous_layout != next_layout {
+            let had_pane_focus = pane_focus
+                .as_ref()
+                .is_some_and(|(_, handle)| handle.contains_focused(window, cx));
+            *pane_focus = next_layout.map(|layout| {
+                let handle = cx.focus_handle().tab_stop(false);
+                let handle = match layout {
+                    Layout::Overlay => handle.tab_index(isize::MIN),
+                    Layout::SideBySide => handle,
+                };
+                (layout, handle)
+            });
+            let keeps_header_focus = next_layout.is_some()
+                && self
+                    .header_buttons
+                    .borrow()
+                    .values()
+                    .any(|handle| handle.is_focused(window));
+            if had_pane_focus && !keeps_header_focus {
+                let target = pane_focus.as_ref().map_or(list_focus, |(_, handle)| handle);
+                window.focus(target, cx);
+            }
+        }
+        let pane = pane.zip(pane_focus.as_ref());
+
+        let owner = cx.entity_id();
+        let inset = self.inset.clone();
+        let floor = self.floor;
+        let measure = canvas(
+            move |bounds, window, cx| {
+                let viewport = window.viewport_size().width;
+                let measured = viewport - bounds.size.width;
+                let before = inset.replace(Some(measured));
+                // A notify raised during a draw schedules no frame, so it waits for the draw to end.
+                if layout_at(before, viewport, floor) != layout_at(Some(measured), viewport, floor)
+                {
+                    window.defer(cx, move |_, cx| cx.notify(owner));
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let body = div()
+            .id(self.ids.body)
+            .test_support()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .child(measure);
+        match pane {
+            None => body.child(list),
+            Some((pane, (Layout::SideBySide, focus))) => body.child(
+                h_resizable(self.ids.split)
+                    .with_state(&self.state)
+                    .child(resizable_panel().child(list))
+                    .child(
+                        resizable_panel()
+                            .size(layout::DETAILS_WIDTH)
+                            .size_range(layout::DETAILS_MIN..layout::DETAILS_MAX)
+                            .flex_none()
+                            .child(div().size_full().track_focus(focus).child(pane)),
+                    ),
+            ),
+            Some((pane, (Layout::Overlay, focus))) => {
+                let start = focus.clone();
+                let end = self.overlay_end.clone();
+                body.child(
+                    div()
+                        .size_full()
+                        .key_context(COVERED_BODY)
+                        .on_action(move |_: &OverlayTab, window, cx| {
+                            window.focus(&start, cx);
+                            window.focus_next(cx);
+                        })
+                        .on_action(move |_: &OverlayTabPrev, window, cx| {
+                            window.focus(&end, cx);
+                            window.focus_prev(cx);
+                        })
+                        .child(list),
+                )
+                .child(self.overlay(pane, focus))
+            }
+        }
+        .into_any_element()
+    }
+
+    /// `pane` over the whole body. It fades in once, when it appears; a selection change inside
+    /// an open overlay keeps the same animation and does not replay it.
+    fn overlay(&self, pane: AnyElement, focus: &FocusHandle) -> impl IntoElement {
+        let [x1, y1, x2, y2] = motion::EASE_OUT;
+        div()
+            .id(self.ids.overlay)
+            .test_support()
+            .absolute()
+            .inset_0()
+            // Clicks, hover and the wheel stop here instead of reaching the list underneath.
+            .occlude()
+            .tab_group()
+            .child(pane)
+            .child(div().absolute().track_focus(&self.overlay_end))
+            .focus_trap(self.ids.overlay, focus)
+            .with_animation(
+                self.ids.overlay,
+                Animation::new(motion::OVERLAY).with_easing(cubic_bezier(x1, y1, x2, y2)),
+                |el, progress| {
+                    #[cfg(test)]
+                    FADE.with(|f| f.set(Some(progress)));
+                    el.opacity(progress)
+                },
+            )
+    }
+}
+
+fn layout_at(inset: Option<Pixels>, viewport: Pixels, floor: Pixels) -> Layout {
+    layout_for(viewport - inset.unwrap_or(layout::SIDEBAR_WIDTH), floor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::ShowPerformance;
+    use crate::nav::{Location, Page, Selection, SessionTime, TimeRange, Tool};
+    use crate::perf::{Counter, snapshot as renders};
+    use crate::shell::MainWindow;
+    use crate::test_support::{
+        bounds_of, exists, frame_at, log_at, open_shell_snapshot, press, request, snapshot,
+    };
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
+    };
+    use std::time::Duration;
+    use traceflare_store::logs::LogLevel;
+    use traceflare_ui::tokens::layout::{
+        DETAILS_MIN, FRAMES_LIST_MIN, LOGS_LIST_MIN, NET_LIST_MIN, SIDEBAR_WIDTH,
+    };
+
+    const MS: u64 = 1_000_000;
+    const ROW: usize = 3;
+
+    /// Runs `$body` once per tool, each in a test of its own.
+    macro_rules! per_tool {
+        (fn $name:ident($case:ident, $cx:ident) $body:block) => {
+            mod $name {
+                use super::*;
+                fn run($case: Case, $cx: &mut TestAppContext) $body
+                #[gpui_kit::test]
+                fn network(cx: &mut TestAppContext) {
+                    run(Case::Network, cx)
+                }
+                #[gpui_kit::test]
+                fn logs(cx: &mut TestAppContext) {
+                    run(Case::Logs, cx)
+                }
+                #[gpui_kit::test]
+                fn performance(cx: &mut TestAppContext) {
+                    run(Case::Performance, cx)
+                }
+            }
+        };
+    }
+
+    /// Like [`per_tool`], for the two tools that show a placeholder pane without a selection.
+    macro_rules! per_list_tool {
+        (fn $name:ident($case:ident, $cx:ident) $body:block) => {
+            mod $name {
+                use super::*;
+                fn run($case: Case, $cx: &mut TestAppContext) $body
+                #[gpui_kit::test]
+                fn network(cx: &mut TestAppContext) {
+                    run(Case::Network, cx)
+                }
+                #[gpui_kit::test]
+                fn logs(cx: &mut TestAppContext) {
+                    run(Case::Logs, cx)
+                }
+            }
+        };
+    }
+
+    /// Like [`per_tool`], for the two tools whose window is wide enough to cross the switch width
+    /// inside the app. Logs only crosses below the window minimum.
+    macro_rules! per_crossing_tool {
+        (fn $name:ident($case:ident, $cx:ident) $body:block) => {
+            mod $name {
+                use super::*;
+                fn run($case: Case, $cx: &mut TestAppContext) $body
+                #[gpui_kit::test]
+                fn network(cx: &mut TestAppContext) {
+                    run(Case::Network, cx)
+                }
+                #[gpui_kit::test]
+                fn performance(cx: &mut TestAppContext) {
+                    run(Case::Performance, cx)
+                }
+            }
+        };
+    }
+
+    /// What a tool shows, as the user sees it.
+    #[derive(Debug, PartialEq)]
+    struct State {
+        open: bool,
+        selected: Option<u32>,
+        /// The first row on screen.
+        first_row: usize,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        Network,
+        Logs,
+        Performance,
+    }
+
+    impl Case {
+        fn pane(self) -> &'static str {
+            match self {
+                Case::Network => "net-details",
+                Case::Logs => "logs-details",
+                Case::Performance => "frame-details",
+            }
+        }
+
+        fn overlay(self) -> &'static str {
+            match self {
+                Case::Network => "net-details-overlay",
+                Case::Logs => "logs-details-overlay",
+                Case::Performance => "frame-details-overlay",
+            }
+        }
+
+        fn body(self) -> &'static str {
+            match self {
+                Case::Network => "net-body",
+                Case::Logs => "logs-body",
+                Case::Performance => "perf-body",
+            }
+        }
+
+        fn close(self) -> &'static str {
+            match self {
+                Case::Network => "net-details-close",
+                Case::Logs => "logs-details-close",
+                Case::Performance => "details-close",
+            }
+        }
+
+        /// The controls in the pane's header row, in tab order.
+        fn controls(self) -> &'static [&'static str] {
+            match self {
+                Case::Network => &["net-copy-url", "net-copy-headers", "net-details-close"],
+                Case::Logs => &["logs-copy-text", "logs-copy-json", "logs-details-close"],
+                Case::Performance => &["details-close"],
+            }
+        }
+
+        fn list(self) -> &'static str {
+            match self {
+                Case::Network => "net-list",
+                Case::Logs => "logs-list",
+                Case::Performance => "frames-table",
+            }
+        }
+
+        fn floor(self) -> Pixels {
+            match self {
+                Case::Network => NET_LIST_MIN,
+                Case::Logs => LOGS_LIST_MIN,
+                Case::Performance => FRAMES_LIST_MIN,
+            }
+        }
+
+        /// The narrowest window that shows the pane beside the list.
+        fn switch(self) -> f32 {
+            f32::from(self.floor() + DETAILS_MIN + SIDEBAR_WIDTH)
+        }
+
+        /// A window that shows the pane over the list. Logs never gets this narrow in the app.
+        fn narrow(self) -> f32 {
+            match self {
+                Case::Logs => self.switch() - 1.,
+                _ => 960.,
+            }
+        }
+
+        fn toolbar(self) -> Option<Counter> {
+            match self {
+                Case::Network => Some(Counter::NetworkToolbar),
+                Case::Logs => Some(Counter::LogsToolbar),
+                Case::Performance => None,
+            }
+        }
+
+        fn snapshot(self) -> std::sync::Arc<traceflare_store::Snapshot> {
+            snapshot(|w, run| match self {
+                Case::Network => {
+                    for i in 0..60u64 {
+                        let url = format!("http://a.com/item/{i}");
+                        request(w, run, "GET", &url, Some(200), i * 100, Some(i * 100 + 50));
+                    }
+                }
+                Case::Logs => {
+                    for i in 0..60u64 {
+                        w.push_log(log_at(run, i * 1_000, LogLevel::Info));
+                    }
+                }
+                Case::Performance => {
+                    for i in 0..40u64 {
+                        w.push_frame(frame_at(run, i, i * 20, 5, 5));
+                    }
+                }
+            })
+        }
+
+        /// The tool's page at a window `width` wide, with nothing selected.
+        fn show(
+            self,
+            cx: &mut TestAppContext,
+            width: f32,
+        ) -> (gpui_kit::Entity<MainWindow>, &mut VisualTestContext) {
+            let (shell, cx) = open_shell_snapshot(cx, self.snapshot());
+            cx.simulate_resize(size(px(width), px(800.)));
+            match self {
+                Case::Network => press(cx, "cmd-4", "ctrl-4"),
+                Case::Logs => press(cx, "cmd-5", "ctrl-5"),
+                Case::Performance => cx.dispatch_action(ShowPerformance),
+            }
+            cx.run_until_parked();
+            frame(cx);
+            // Network and Logs open scrolled to the end, so the rows to click are off screen.
+            self.scroll_to(&shell, 0, cx);
+            (shell, cx)
+        }
+
+        /// [`Self::show`], then the details of one item opened the way a user opens them.
+        fn open(
+            self,
+            cx: &mut TestAppContext,
+            width: f32,
+        ) -> (gpui_kit::Entity<MainWindow>, &mut VisualTestContext) {
+            let (shell, cx) = self.show(cx, width);
+            self.open_details(&shell, cx);
+            (shell, cx)
+        }
+
+        fn open_details(self, shell: &gpui_kit::Entity<MainWindow>, cx: &mut VisualTestContext) {
+            match self {
+                Case::Network => {
+                    click(cx, ("row", ROW));
+                    cx.simulate_keystrokes("enter");
+                }
+                Case::Logs => {
+                    click(cx, format!("log-row-{ROW}"));
+                    cx.simulate_keystrokes("enter");
+                }
+                Case::Performance => self.select_frame(shell, ROW, cx),
+            }
+            cx.run_until_parked();
+            frame(cx);
+        }
+
+        /// Selects frame `seq` the way a link to it would, keeping a range.
+        fn select_frame(
+            self,
+            shell: &gpui_kit::Entity<MainWindow>,
+            seq: usize,
+            cx: &mut VisualTestContext,
+        ) {
+            let id = shell.read_with(cx, |s, cx| {
+                s.performance_view()
+                    .read(cx)
+                    .snapshot_frame(seq, cx)
+                    .expect("frame")
+                    .id
+            });
+            let to = Location {
+                page: Page::Tool(Tool::Performance),
+                selection: Some(Selection::Frame(id)),
+                range: Some(TimeRange::new(SessionTime(0), SessionTime(1_000 * MS))),
+            };
+            shell.update_in(cx, |s, w, cx| s.navigate(to, w, cx));
+            cx.run_until_parked();
+            frame(cx);
+        }
+
+        /// Selects the next item.
+        fn select_next(self, shell: &gpui_kit::Entity<MainWindow>, cx: &mut VisualTestContext) {
+            match self {
+                Case::Performance => self.select_frame(shell, ROW + 1, cx),
+                _ => {
+                    cx.simulate_keystrokes("down");
+                    cx.run_until_parked();
+                    frame(cx);
+                }
+            }
+        }
+
+        fn scroll_to(
+            self,
+            shell: &gpui_kit::Entity<MainWindow>,
+            row: usize,
+            cx: &mut VisualTestContext,
+        ) {
+            match self {
+                Case::Network => {
+                    let view = shell.read_with(cx, |s, _| s.network_view().clone());
+                    view.update(cx, |v, cx| v.scroll_to_row(row, cx));
+                }
+                Case::Logs => {
+                    let view = shell.read_with(cx, |s, _| s.logs_view().clone());
+                    view.update(cx, |v, _| v.scroll_to_row(row));
+                }
+                Case::Performance => {
+                    let list =
+                        shell.read_with(cx, |s, cx| s.performance_view().read(cx).list().clone());
+                    list.update(cx, |l, cx| l.scroll_to_row(row, cx));
+                }
+            }
+            frame(cx);
+        }
+
+        fn state(self, shell: &gpui_kit::Entity<MainWindow>, cx: &mut VisualTestContext) -> State {
+            match self {
+                Case::Network => shell.read_with(cx, |s, cx| {
+                    let v = s.network_view().read(cx);
+                    State {
+                        open: v.details_open(),
+                        selected: v.selected(),
+                        first_row: v.visible_end(cx).saturating_sub(v.visible_rows(cx)),
+                    }
+                }),
+                Case::Logs => shell.read_with(cx, |s, cx| {
+                    let v = s.logs_view().read(cx);
+                    State {
+                        open: v.details_open(),
+                        selected: v.selected(),
+                        first_row: v.rendered().start,
+                    }
+                }),
+                Case::Performance => shell.read_with(cx, |s, cx| {
+                    let view = s.performance_view().read(cx);
+                    let selected = view.selection();
+                    State {
+                        open: selected.is_some(),
+                        selected: selected.map(|id| id.seq as u32),
+                        first_row: view.list().read(cx).first_visible_row(cx),
+                    }
+                }),
+            }
+        }
+
+        /// The header control that has the keyboard focus, if any.
+        fn focused_control(self, cx: &mut VisualTestContext) -> Option<&'static str> {
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+                self.controls().iter().copied().find(|id| {
+                    window
+                        .try_find(*id)
+                        .is_some_and(|e| e.focused() == Some(true))
+                })
+            })
+        }
+
+        /// Presses Tab until `id` has the focus, as a user would; false after `limit` presses.
+        fn tab_to(self, id: &'static str, limit: usize, cx: &mut VisualTestContext) -> bool {
+            for _ in 0..limit {
+                if self.focused_control(cx) == Some(id) {
+                    return true;
+                }
+                cx.simulate_keystrokes("tab");
+                cx.run_until_parked();
+                frame(cx);
+            }
+            self.focused_control(cx) == Some(id)
+        }
+
+        fn focus_list(self, shell: &gpui_kit::Entity<MainWindow>, cx: &mut VisualTestContext) {
+            let handle = self.list_handle(shell, cx);
+            cx.update(|window, cx| window.focus(&handle, cx));
+            frame(cx);
+        }
+
+        fn list_handle(
+            self,
+            shell: &gpui_kit::Entity<MainWindow>,
+            cx: &mut VisualTestContext,
+        ) -> gpui_kit::FocusHandle {
+            shell.read_with(cx, |s, cx| match self {
+                Case::Network => s.network_view().read(cx).focus_handle(cx),
+                Case::Logs => s.logs_view().read(cx).focus_handle(),
+                Case::Performance => s
+                    .performance_view()
+                    .read(cx)
+                    .list()
+                    .read(cx)
+                    .focus_handle(cx),
+            })
+        }
+
+        /// Everything the overlay covers that can take the focus.
+        fn covered_handles(
+            self,
+            shell: &gpui_kit::Entity<MainWindow>,
+            cx: &mut VisualTestContext,
+        ) -> Vec<gpui_kit::FocusHandle> {
+            let mut handles = vec![self.list_handle(shell, cx)];
+            if let Case::Performance = self {
+                shell.read_with(cx, |s, cx| {
+                    let view = s.performance_view().read(cx);
+                    handles.push(view.chart().read(cx).focus_handle().clone());
+                    handles.push(view.list().read(cx).filter_focus_handle(cx));
+                });
+            }
+            handles
+        }
+
+        /// Whether the focused element is on screen. Focus on an element that is not drawn
+        /// leaves every key without a handler.
+        fn focus_is_live(shell: &gpui_kit::Entity<MainWindow>, cx: &mut VisualTestContext) -> bool {
+            let root = shell.read_with(cx, |s, _| s.focus_handle());
+            cx.update(|window, cx| root.contains_focused(window, cx))
+        }
+
+        fn list_focused(
+            self,
+            shell: &gpui_kit::Entity<MainWindow>,
+            cx: &mut VisualTestContext,
+        ) -> bool {
+            let handle = self.list_handle(shell, cx);
+            cx.update(|window, _| handle.is_focused(window))
+        }
+    }
+
+    fn frame(cx: &mut VisualTestContext) {
+        for _ in 0..2 {
+            cx.update(|window, cx| window.render_frame(cx));
+        }
+        cx.run_until_parked();
+    }
+
+    fn resize(cx: &mut VisualTestContext, width: f32) {
+        cx.simulate_resize(size(px(width), px(800.)));
+        frame(cx);
+    }
+
+    fn click(cx: &mut VisualTestContext, id: impl Into<gpui_kit::ElementId>) {
+        let id = id.into();
+        frame(cx);
+        cx.update(|window, cx| window.click(id, cx));
+        cx.run_until_parked();
+        frame(cx);
+    }
+
+    fn viewport_width(cx: &mut VisualTestContext) -> Pixels {
+        cx.update(|window, _| window.viewport_size().width)
+    }
+
+    #[test]
+    fn layout_switches_where_the_list_floor_and_the_narrowest_pane_fit() {
+        for floor in [NET_LIST_MIN, FRAMES_LIST_MIN, LOGS_LIST_MIN] {
+            let fits = floor + DETAILS_MIN;
+            assert_eq!(layout_for(fits - px(1.), floor), Layout::Overlay);
+            assert_eq!(layout_for(fits, floor), Layout::SideBySide);
+            assert_eq!(layout_for(fits + px(1.), floor), Layout::SideBySide);
+        }
+        let window = |floor: Pixels| f32::from(floor + DETAILS_MIN + SIDEBAR_WIDTH);
+        assert_eq!(window(NET_LIST_MIN), 1128.);
+        assert_eq!(window(FRAMES_LIST_MIN), 1029.);
+        assert_eq!(window(LOGS_LIST_MIN), 960.);
+    }
+
+    per_tool! {
+        fn each_tool_switches_layout_at_its_window_width(case, cx) {
+            let (_shell, cx) = case.open(cx, case.switch() - 1.);
+            let narrow = exists(cx, case.overlay());
+            assert!(narrow, "{case:?} shows the pane over the list one pixel below its width");
+            assert!(exists(cx, case.pane()));
+            resize(cx, case.switch());
+            assert!(!exists(cx, case.overlay()), "{case:?} is side by side at its width");
+            let (pane, body) = (bounds_of(cx, case.pane()), bounds_of(cx, case.body()));
+            assert!(pane.left() > body.left(), "the pane is beside the list");
+            assert!(pane.right() <= viewport_width(cx));
+            resize(cx, 1280.);
+            assert!(!exists(cx, case.overlay()), "{case:?} is side by side at 1280");
+            assert!(exists(cx, case.pane()));
+        }
+    }
+
+    per_tool! {
+        fn the_overlay_covers_the_body_and_stays_on_screen(case, cx) {
+            let (_shell, cx) = case.open(cx, case.narrow());
+            let widths = match case {
+                Case::Logs => [case.narrow(), case.narrow() - 20.],
+                _ => [case.narrow(), case.switch() - 1.],
+            };
+            for width in widths {
+                resize(cx, width);
+                let viewport = viewport_width(cx);
+                let body = bounds_of(cx, case.body());
+                assert_eq!(bounds_of(cx, case.overlay()), body, "{case:?} at {width}");
+                for id in [case.pane(), case.close()] {
+                    assert!(bounds_of(cx, id).right() <= viewport, "{id} at {width}");
+                }
+            }
+        }
+    }
+
+    per_tool! {
+        fn crossing_the_switch_width_changes_only_the_layout(case, cx) {
+            let (shell, cx) = case.open(cx, 1280.);
+            case.scroll_to(&shell, 20, cx);
+            let before = case.state(&shell, cx);
+            assert!(before.open && before.selected.is_some());
+            assert!(before.first_row > 0, "the list is scrolled");
+            for width in [case.narrow(), 1280.] {
+                resize(cx, width);
+                assert_eq!(case.state(&shell, cx), before, "{case:?} at {width}");
+                assert!(exists(cx, case.pane()));
+                assert_eq!(exists(cx, case.overlay()), width < case.switch());
+            }
+        }
+    }
+
+    per_tool! {
+        fn crossing_the_switch_width_settles_in_one_frame(case, cx) {
+            let (_shell, cx) = case.open(cx, 1280.);
+            let draw = |cx: &mut VisualTestContext| {
+                cx.update(|window, cx| {
+                    window.render_frame(cx);
+                    let at = |id: &'static str| window.try_find(id).map(|e| e.bounds());
+                    (
+                        at(case.body()),
+                        at(case.overlay()),
+                        at(case.pane()),
+                        at(case.list()),
+                    )
+                })
+            };
+            for (width, overlay) in [(case.narrow(), true), (1280., false)] {
+                cx.simulate_resize(size(px(width), px(800.)));
+                let first = draw(cx);
+                assert_eq!(first.1.is_some(), overlay, "{case:?} at {width}, first frame");
+                assert_eq!(draw(cx), first, "{case:?} at {width}: a second frame changes nothing");
+            }
+        }
+    }
+
+    per_crossing_tool! {
+        fn crossing_the_switch_width_rebuilds_no_chrome(case, cx) {
+            let (_shell, cx) = case.open(cx, 1280.);
+            let draw = |cx: &mut VisualTestContext| cx.update(|w, cx| w.draw(cx).clear(cx));
+            for _ in 0..3 {
+                draw(cx);
+            }
+            let parts = [Some(Counter::TitleBar), Some(Counter::Sidebar), case.toolbar()];
+            // Any resize rebuilds what depends on the window's width, so a crossing is compared
+            // with a resize of the same count that stays on one side of the switch.
+            let mut rebuilt = |widths: [f32; 2]| {
+                let before = renders();
+                for width in widths {
+                    cx.simulate_resize(size(px(width), px(800.)));
+                    for _ in 0..3 {
+                        draw(cx);
+                    }
+                }
+                let after = renders();
+                parts.map(|part| part.map(|p| after[p as usize] - before[p as usize]))
+            };
+            let plain = rebuilt([1400., 1280.]);
+            let crossing = rebuilt([case.narrow(), 1280.]);
+            assert_eq!(crossing, plain, "{case:?}: title bar, sidebar and toolbar rebuilds");
+        }
+    }
+
+    per_tool! {
+        fn close_returns_focus_to_the_list(case, cx) {
+            let (shell, cx) = case.show(cx, 1280.);
+            for width in [case.narrow(), 1280.] {
+                resize(cx, width);
+                case.open_details(&shell, cx);
+                assert!(exists(cx, case.pane()), "{case:?} at {width}");
+                // Focus is somewhere else, as when the Close button holds it.
+                let elsewhere = shell.read_with(cx, |s, _| s.focus_handle());
+                cx.update(|window, cx| window.focus(&elsewhere, cx));
+                assert!(!case.list_focused(&shell, cx));
+                click(cx, case.close());
+                assert!(!exists(cx, case.pane()), "{case:?} at {width}");
+                assert!(!exists(cx, case.overlay()));
+                assert!(case.list_focused(&shell, cx), "{case:?} at {width}");
+                let (list, body) = (bounds_of(cx, case.list()), bounds_of(cx, case.body()));
+                assert_eq!((list.left(), list.right()), (body.left(), body.right()));
+            }
+        }
+    }
+
+    per_tool! {
+        fn tab_from_the_list_reaches_the_pane_controls(case, cx) {
+            let (shell, cx) = case.show(cx, 1280.);
+            for width in [case.narrow(), 1280.] {
+                resize(cx, width);
+                case.open_details(&shell, cx);
+                case.focus_list(&shell, cx);
+                for id in case.controls() {
+                    assert!(case.tab_to(id, 12, cx), "{case:?} at {width}: Tab never reached {id}");
+                }
+                // Back in the list, the pane is closed for the next width.
+                click(cx, case.close());
+            }
+        }
+    }
+
+    per_tool! {
+        fn enter_and_space_activate_the_pane_controls(case, cx) {
+            let (shell, cx) = case.show(cx, case.narrow());
+            for id in case.controls() {
+                for key in ["enter", "space"] {
+                    case.open_details(&shell, cx);
+                    case.focus_list(&shell, cx);
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("untouched".into()));
+                    assert!(case.tab_to(id, 12, cx), "{case:?}: Tab never reached {id}");
+                    // A key press is a key down and a key up; a control activates on the up.
+                    cx.update(|window, cx| window.press(key, cx));
+                    cx.run_until_parked();
+                    frame(cx);
+                    if *id == case.close() {
+                        assert!(!exists(cx, case.pane()), "{id} closes the pane on {key}");
+                        assert!(case.list_focused(&shell, cx), "{id} on {key} returns focus");
+                    } else {
+                        let copied = cx.read_from_clipboard().and_then(|c| c.text());
+                        assert_ne!(copied.as_deref(), Some("untouched"), "{id} copies on {key}");
+                        click(cx, case.close());
+                    }
+                }
+            }
+        }
+    }
+
+    per_tool! {
+        fn tab_never_lands_on_what_the_overlay_covers(case, cx) {
+            let (shell, cx) = case.open(cx, case.narrow());
+            assert!(exists(cx, case.overlay()));
+            let covered = case.covered_handles(&shell, cx);
+            case.focus_list(&shell, cx);
+            // Forward and back, further than the whole ring of tab stops.
+            for key in ["tab", "shift-tab"] {
+                for press in 0..60 {
+                    cx.simulate_keystrokes(key);
+                    cx.run_until_parked();
+                    frame(cx);
+                    let landed = cx.update(|window, _| {
+                        covered.iter().position(|h| h.is_focused(window))
+                    });
+                    assert_eq!(landed, None, "{case:?}: {key} number {press} landed under the overlay");
+                }
+            }
+        }
+    }
+
+    per_tool! {
+        fn escape_with_the_focus_in_the_pane_returns_it_to_the_list(case, cx) {
+            let (shell, cx) = case.show(cx, 1280.);
+            for width in [case.narrow(), 1280.] {
+                resize(cx, width);
+                case.open_details(&shell, cx);
+                case.focus_list(&shell, cx);
+                assert!(case.tab_to(case.close(), 12, cx), "{case:?} at {width}");
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
+                frame(cx);
+                assert!(!exists(cx, case.pane()), "{case:?} at {width}: Esc closes the pane");
+                assert!(case.list_focused(&shell, cx), "{case:?} at {width}: focus is on the list");
+            }
+        }
+    }
+
+    per_tool! {
+        fn covered_stops_enter_the_overlay_at_the_correct_end(case, cx) {
+            let (shell, cx) = case.open(cx, case.narrow());
+            let mut failures = Vec::new();
+            let covered_handles = case.covered_handles(&shell, cx);
+            for (stop, handle) in covered_handles.iter().enumerate() {
+                for (key, expected) in [
+                    ("tab", case.controls()[0]),
+                    ("shift-tab", case.close()),
+                ] {
+                    cx.update(|window, cx| window.focus(handle, cx));
+                    frame(cx);
+                    cx.simulate_keystrokes(key);
+                    let actual = case.focused_control(cx);
+                    if actual != Some(expected) {
+                        let covered = cx.update(|window, _| {
+                            covered_handles.iter().position(|h| h.is_focused(window))
+                        });
+                        failures.push((stop, key, expected, actual, covered));
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "{case:?}: (start, key, expected, actual, covered): {failures:?}");
+        }
+    }
+
+    per_tool! {
+        fn escape_works_immediately_after_resizing_with_close_focused(case, cx) {
+            let (shell, cx) = case.show(cx, 1280.);
+            let mut failures = Vec::new();
+            for (from, to) in [(case.narrow(), 1280.), (1280., case.narrow())] {
+                resize(cx, from);
+                case.open_details(&shell, cx);
+                case.focus_list(&shell, cx);
+                assert!(case.tab_to(case.close(), 12, cx), "{case:?} at {from}");
+                cx.simulate_resize(size(px(to), px(800.)));
+                let close_focused = cx.update(|window, cx| {
+                    window.render_frame(cx);
+                    window.find(case.close()).focused() == Some(true)
+                });
+                cx.simulate_keystrokes("escape");
+                frame(cx);
+                let open = exists(cx, case.pane());
+                if !close_focused || open {
+                    failures.push((from, to, close_focused, open));
+                }
+                if open {
+                    click(cx, case.close());
+                }
+            }
+            assert!(failures.is_empty(), "{case:?}: (from, to, Close focused, open after Esc): {failures:?}");
+        }
+    }
+
+    per_tool! {
+        fn tab_leaves_the_side_by_side_pane_after_an_overlay(case, cx) {
+            let (shell, cx) = case.open(cx, case.narrow());
+            case.focus_list(&shell, cx);
+            assert!(case.tab_to(case.close(), 12, cx));
+            resize(cx, 1280.);
+            assert!(!exists(cx, case.overlay()));
+            case.focus_list(&shell, cx);
+            assert!(case.tab_to(case.close(), 12, cx));
+            cx.simulate_keystrokes("tab");
+            assert_eq!(case.focused_control(cx), None, "{case:?}: Tab still traps focus");
+        }
+    }
+
+    per_tool! {
+        fn resizing_an_open_pane_preserves_search_and_palette_focus(case, cx) {
+            let (shell, cx) = case.open(cx, 1280.);
+            let focused = |cx: &mut VisualTestContext| {
+                cx.update(|window, cx| window.focused(cx).expect("a focused element"))
+            };
+            match case {
+                Case::Performance => click(cx, "frames-filter"),
+                _ => press(cx, "cmd-f", "ctrl-f"),
+            }
+            frame(cx);
+            let search = focused(cx);
+            resize(cx, case.narrow());
+            assert_eq!(focused(cx), search);
+            assert!(exists(cx, case.overlay()));
+
+            case.focus_list(&shell, cx);
+            assert!(case.tab_to(case.close(), 12, cx));
+            let close = focused(cx);
+            press(cx, "cmd-k", "ctrl-k");
+            frame(cx);
+            let palette = focused(cx);
+            assert_ne!(palette, close);
+            resize(cx, 1280.);
+            assert_eq!(focused(cx), palette);
+            assert!(exists(cx, case.pane()));
+            assert!(!exists(cx, case.overlay()));
+            cx.simulate_keystrokes("escape");
+            frame(cx);
+            assert_eq!(focused(cx), close, "palette returns focus to Close");
+            assert_eq!(case.focused_control(cx), Some(case.close()));
+        }
+    }
+
+    /// The point over frame `seq`'s bar in the frame chart, for a pointer that has to hover and
+    /// click it.
+    fn bar_at(cx: &mut VisualTestContext, seq: usize) -> gpui_kit::Point<Pixels> {
+        let chart = bounds_of(cx, "frame-chart");
+        point(
+            chart.origin.x + px(seq as f32 * 6. + 3.),
+            chart.origin.y + chart.size.height / 2.,
+        )
+    }
+
+    /// Hovers a bar and clicks it without moving the pointer.
+    fn click_bar(cx: &mut VisualTestContext, seq: usize) {
+        let at = bar_at(cx, seq);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.simulate_click(at, Modifiers::none());
+        cx.run_until_parked();
+        frame(cx);
+    }
+
+    #[gpui_kit::test]
+    fn the_chart_tooltip_does_not_show_over_the_overlay(cx: &mut TestAppContext) {
+        let case = Case::Performance;
+        let (_shell, cx) = case.show(cx, 1280.);
+        for width in [1280., case.narrow()] {
+            resize(cx, width);
+            click_bar(cx, ROW);
+            assert!(
+                exists(cx, case.pane()),
+                "{width}: the click selects the frame"
+            );
+            let overlay = exists(cx, case.overlay());
+            assert_eq!(overlay, width < case.switch());
+            // Beside the list the pointer still hovers the bar, so its tooltip stays.
+            assert_eq!(
+                exists(cx, "frame-tooltip"),
+                !overlay,
+                "{width}: the tooltip"
+            );
+            click(cx, case.close());
+        }
+    }
+
+    #[gpui_kit::test]
+    fn closing_while_no_frame_matches_the_filter_keeps_a_working_focus(cx: &mut TestAppContext) {
+        let case = Case::Performance;
+        let (shell, cx) = case.show(cx, 1280.);
+        // The filter matches frame numbers; none of the 40 frames has 999 in it.
+        click(cx, "frames-filter");
+        cx.simulate_input("999");
+        cx.run_until_parked();
+        frame(cx);
+        assert!(exists(cx, "frames-empty"), "no frame matches the filter");
+        for width in [1280., case.narrow()] {
+            resize(cx, width);
+            click_bar(cx, ROW);
+            assert!(
+                exists(cx, case.pane()),
+                "{width}: the click selects the frame"
+            );
+            click(cx, case.close());
+            assert!(!exists(cx, case.pane()), "{width}");
+            assert!(
+                Case::focus_is_live(&shell, cx),
+                "{width}: Close leaves a focus on screen"
+            );
+            assert!(case.list_focused(&shell, cx), "{width}: and it is the list");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn escape_while_no_frame_matches_the_filter_keeps_a_working_focus(cx: &mut TestAppContext) {
+        let case = Case::Performance;
+        let (shell, cx) = case.show(cx, 1280.);
+        click(cx, "frames-filter");
+        cx.simulate_input("999");
+        cx.run_until_parked();
+        frame(cx);
+        assert!(exists(cx, "frames-empty"), "no frame matches the filter");
+        // Esc in the filter hands the focus to the list.
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        frame(cx);
+        assert!(
+            Case::focus_is_live(&shell, cx),
+            "Esc in the filter leaves a focus on screen"
+        );
+        assert!(case.list_focused(&shell, cx), "and it is the list");
+        for width in [1280., case.narrow()] {
+            resize(cx, width);
+            click_bar(cx, ROW);
+            assert!(
+                exists(cx, case.pane()),
+                "{width}: the click selects the frame"
+            );
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            frame(cx);
+            assert!(!exists(cx, case.pane()), "{width}: Esc clears the frame");
+            assert!(
+                Case::focus_is_live(&shell, cx),
+                "{width}: Esc leaves a focus on screen"
+            );
+        }
+    }
+
+    per_list_tool! {
+        fn escape_in_the_overlay_keeps_the_dismissal_order(case, cx) {
+            let (shell, cx) = case.open(cx, case.narrow());
+            assert!(exists(cx, case.overlay()));
+            let selected = case.state(&shell, cx).selected;
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            let state = case.state(&shell, cx);
+            assert!(!state.open, "the first Esc closes the pane");
+            assert_eq!(state.selected, selected, "and keeps the selection");
+            frame(cx);
+            assert!(!exists(cx, case.overlay()));
+            assert!(case.list_focused(&shell, cx), "focus is on the list afterwards");
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert_eq!(case.state(&shell, cx).selected, None, "the second clears it");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_first_escape_over_a_frame_clears_it_and_keeps_the_range(cx: &mut TestAppContext) {
+        let case = Case::Performance;
+        let (shell, cx) = case.open(cx, case.narrow());
+        assert!(exists(cx, case.overlay()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        frame(cx);
+        assert_eq!(case.state(&shell, cx).selected, None);
+        assert!(shell.read_with(cx, |s, _| s.current().range).is_some());
+        assert!(!exists(cx, case.overlay()));
+        assert!(
+            Case::focus_is_live(&shell, cx),
+            "focus is on screen afterwards"
+        );
+    }
+
+    per_list_tool! {
+        fn keys_in_the_overlay_move_the_selection_and_the_pane_follows(case, cx) {
+            let (shell, cx) = case.open(cx, case.narrow());
+            assert!(exists(cx, case.overlay()));
+            let title = |cx: &mut VisualTestContext| {
+                let id = match case {
+                    Case::Network => "net-details-url",
+                    _ => "details-time",
+                };
+                cx.update(|window, cx| {
+                    window.render_frame(cx);
+                    window.find(id).label().map(str::to_string)
+                })
+            };
+            let first = title(cx);
+            for key in ["down", "j"] {
+                let before = case.state(&shell, cx).selected.expect("selected");
+                cx.simulate_keystrokes(key);
+                cx.run_until_parked();
+                frame(cx);
+                assert_eq!(case.state(&shell, cx).selected, Some(before + 1), "{key}");
+                assert!(exists(cx, case.overlay()), "the pane stays open");
+            }
+            assert_ne!(title(cx), first, "the pane shows the new selection");
+        }
+    }
+
+    per_list_tool! {
+        fn a_single_click_does_not_open_the_overlay(case, cx) {
+            let (shell, cx) = case.show(cx, case.narrow());
+            match case {
+                Case::Network => click(cx, ("row", ROW)),
+                _ => click(cx, format!("log-row-{ROW}")),
+            }
+            let state = case.state(&shell, cx);
+            assert_eq!(state.selected, Some(ROW as u32));
+            assert!(!state.open);
+            assert!(!exists(cx, case.overlay()) && !exists(cx, case.pane()));
+        }
+    }
+
+    per_list_tool! {
+        fn the_overlay_shows_nothing_without_a_selection(case, cx) {
+            let (shell, cx) = case.open(cx, case.narrow());
+            assert!(exists(cx, case.overlay()));
+            // The selection goes while the details stay open.
+            let to = Location {
+                page: Page::Tool(match case {
+                    Case::Network => Tool::Network,
+                    _ => Tool::Logs,
+                }),
+                selection: None,
+                range: None,
+            };
+            shell.update_in(cx, |s, w, cx| s.navigate(to, w, cx));
+            cx.run_until_parked();
+            frame(cx);
+            let state = case.state(&shell, cx);
+            assert!(state.open && state.selected.is_none(), "{state:?}");
+            assert!(!exists(cx, case.overlay()), "no overlay without a selection");
+            assert!(!exists(cx, case.pane()), "and no placeholder");
+            let (list, body) = (bounds_of(cx, case.list()), bounds_of(cx, case.body()));
+            assert_eq!((list.left(), list.right()), (body.left(), body.right()));
+            // Side by side the placeholder stays.
+            resize(cx, 1280.);
+            assert!(exists(cx, case.pane()));
+        }
+    }
+
+    per_list_tool! {
+        fn clicks_and_the_wheel_over_the_overlay_do_not_reach_the_list(case, cx) {
+            let (shell, cx) = case.open(cx, case.narrow());
+            let overlay = bounds_of(cx, case.overlay());
+            let before = case.state(&shell, cx);
+            // A point over a list row that the pane hides, away from the pane's own controls.
+            let row = match case {
+                Case::Network => bounds_of(cx, "net-list"),
+                _ => bounds_of(cx, "logs-list"),
+            };
+            let at = point(overlay.center().x, row.top() + px(70.));
+            cx.simulate_click(at, Modifiers::none());
+            cx.run_until_parked();
+            frame(cx);
+            assert_eq!(case.state(&shell, cx), before, "a click changes nothing underneath");
+            cx.simulate_event(ScrollEvent {
+                position: at,
+                delta: ScrollDelta::Pixels(point(px(0.), px(-2_000.))),
+                modifiers: Modifiers::none(),
+                ..Default::default()
+            });
+            frame(cx);
+            assert_eq!(case.state(&shell, cx), before, "the wheel does not scroll the list");
+        }
+    }
+
+    per_tool! {
+        fn the_overlay_fades_in_unless_motion_is_reduced(case, cx) {
+            let (shell, cx) = case.show(cx, case.narrow());
+            for reduced in [true, false] {
+                cx.update(|_, cx| cx.set_reduce_motion(reduced));
+                FADE.with(|f| f.set(None));
+                case.open_details(&shell, cx);
+                let first = FADE.with(|f| f.get()).expect("the overlay was built");
+                if reduced {
+                    assert_eq!(first, 1., "{case:?} shows no fade");
+                } else {
+                    assert!(first < 1., "{case:?} starts a fade: {first}");
+                }
+                // Close, so the next round opens a new overlay.
+                click(cx, case.close());
+            }
+        }
+    }
+
+    per_tool! {
+        fn the_overlay_does_not_fade_again_when_the_selection_changes(case, cx) {
+            let (shell, cx) = case.show(cx, case.narrow());
+            cx.update(|_, cx| cx.set_reduce_motion(false));
+            case.open_details(&shell, cx);
+            assert!(FADE.with(|f| f.get()).expect("built") < 1.);
+            cx.executor().advance_clock(Duration::from_secs(1));
+            frame(cx);
+            assert_eq!(FADE.with(|f| f.get()), Some(1.), "the fade finished");
+            FADE.with(|f| f.set(None));
+            case.select_next(&shell, cx);
+            frame(cx);
+            assert_ne!(FADE.with(|f| f.get()), Some(0.), "{case:?} replayed the fade");
+            assert!(FADE.with(|f| f.get()).is_none_or(|p| p == 1.));
+        }
+    }
+}

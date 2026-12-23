@@ -35,6 +35,7 @@ fn init_with(cx: &mut App, phases: &mut Option<&mut StartupPhases>) {
     theme::install(cx);
     mark(phases, "theme_installed");
     cx.bind_keys(keymap::bindings());
+    cx.bind_keys(crate::tools::details_split::overlay_tab_bindings());
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &NewWindow, cx| {
         if let Err(err) = open_main_window(cx) {

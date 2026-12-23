@@ -431,6 +431,11 @@ impl FramesList {
         self.table.read(cx).focus_handle(cx)
     }
 
+    #[cfg(test)]
+    pub fn filter_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
+    }
+
     fn focus_table(&self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = self.focus_handle(cx);
         window.focus(&handle, cx);
@@ -646,6 +651,12 @@ impl FramesList {
         }
     }
 
+    /// The first row the table draws.
+    #[cfg(test)]
+    pub fn first_visible_row(&self, cx: &App) -> usize {
+        self.table.read(cx).visible_range().rows().start
+    }
+
     /// Scrolls `row` to the top of the table.
     pub fn scroll_to_row(&self, row: usize, cx: &mut Context<Self>) {
         self.table.update(cx, |t, cx| {
@@ -775,9 +786,12 @@ impl Render for FramesList {
             div().flex_1().into_any_element()
         } else if self.rows.is_empty() {
             let label = "No frames match your filters.";
+            // The table is not drawn, but it still owns the list's focus: without this, focus
+            // sent to it would point at an element that is not on screen.
             div()
                 .id("frames-empty")
                 .test_support()
+                .track_focus(&self.focus_handle(cx))
                 .aria_label(label)
                 .flex_1()
                 .flex()

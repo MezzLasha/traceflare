@@ -9,14 +9,11 @@ use super::view::PerformanceView;
 use crate::nav::{Location, Page, Selection, Tool};
 use crate::tools::network::model::{format_duration_ns, format_time, status_text};
 use crate::tools::{OpenLocation, ReplaceLocation};
-use gpui_kit::component::resizable::{
-    ResizablePanelEvent, ResizableState, h_resizable, resizable_panel,
-};
 use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Div, Entity, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Pixels, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
-    Subscription, Task, TestSupportExt as _, Window, div, relative,
+    AnyElement, AppContext as _, Context, Div, Hsla, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Task, TestSupportExt as _,
+    Window, div, relative,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -273,6 +270,7 @@ struct Key {
 }
 
 /// The details pane's state.
+#[derive(Default)]
 pub(super) struct DetailsState {
     /// The selected frame and what it showed last; `Some` while the pane is open.
     key: Option<Key>,
@@ -288,28 +286,6 @@ pub(super) struct DetailsState {
     runs: usize,
     job: Option<Task<()>>,
     timer: Option<Task<()>>,
-    split: Option<Entity<ResizableState>>,
-    width: Pixels,
-    split_sub: Option<Subscription>,
-}
-
-impl Default for DetailsState {
-    fn default() -> Self {
-        Self {
-            key: None,
-            started: None,
-            last_start: None,
-            trailing: None,
-            result: None,
-            skeleton: false,
-            runs: 0,
-            job: None,
-            timer: None,
-            split: None,
-            width: layout::DETAILS_WIDTH,
-            split_sub: None,
-        }
-    }
 }
 
 impl DetailsState {
@@ -530,51 +506,6 @@ impl PerformanceView {
         }));
     }
 
-    /// `main` beside the details pane in a split the user can resize; `main` alone while no
-    /// frame is selected.
-    pub(super) fn with_details(&mut self, main: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        if !self.details.is_open() {
-            return main;
-        }
-        let state = match &self.details.split {
-            Some(state) => state.clone(),
-            None => {
-                let state = cx.new(|_| ResizableState::default());
-                self.details.split_sub = Some(cx.subscribe(
-                    &state,
-                    |this, state, _: &ResizablePanelEvent, cx| {
-                        if let Some(&w) = state.read(cx).sizes().last() {
-                            this.details.width = w;
-                        }
-                    },
-                ));
-                self.details.split = Some(state.clone());
-                state
-            }
-        };
-        let pane = self
-            .pane
-            .clone()
-            .cached(StyleRefinement::default().size_full());
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .child(
-                h_resizable("perf-split")
-                    .with_state(&state)
-                    .child(resizable_panel().child(div().size_full().flex().flex_col().child(main)))
-                    .child(
-                        resizable_panel()
-                            .size(self.details.width)
-                            .size_range(layout::DETAILS_MIN..layout::DETAILS_MAX)
-                            .flex_none()
-                            .child(pane),
-                    ),
-            )
-            .into_any_element()
-    }
-
     fn render_details(&mut self, cx: &mut Context<Self>) -> AnyElement {
         crate::perf::bump(crate::perf::Counter::DetailsPane, 1);
         let t = *cx.tokens();
@@ -631,8 +562,16 @@ impl PerformanceView {
                 status_colour,
             ))
             .child(
-                button(&t, "details-close", "Close")
-                    .on_click(cx.listener(|this, _, _, cx| this.close_details(cx))),
+                self.split
+                    .header_button("details-close", cx)
+                    .label("Close")
+                    .compact()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_details(cx);
+                        // The button is leaving the tree, so focus goes back to the list.
+                        let list = this.list.read(cx).focus_handle(cx);
+                        window.focus(&list, cx);
+                    })),
             );
         let body = div()
             .id("details-body")

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use traceflare_store::logs::LogRow;
 use traceflare_store::time::EntryId;
 use traceflare_ui::theme::TokensExt as _;
-use traceflare_ui::tokens::{alpha, font, layout, radius, row, space};
+use traceflare_ui::tokens::{alpha, font, layout, row, space};
 
 /// A record across sessions: run ids restart at 1 in every session, so an id alone is not unique.
 pub(super) type RecordKey = (u64, EntryId);
@@ -300,21 +300,6 @@ impl LogsView {
                         .child(value),
                 )
         };
-        let button = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .test_support()
-                .aria_label(label)
-                .flex_none()
-                .px(space::S8)
-                .py(space::S2)
-                .rounded(radius::CONTROL)
-                .bg(Hsla::from(t.elevated))
-                .text_size(font::LABEL)
-                .text_color(Hsla::from(t.text))
-                .cursor_pointer()
-                .child(label)
-        };
         let heading = |id: &'static str, title: &'static str| {
             div()
                 .id(id)
@@ -334,18 +319,30 @@ impl LogsView {
                     .gap(space::S8)
                     .child(div().flex_1().font_weight(font::SEMIBOLD).child("Details"))
                     .child(
-                        button("logs-copy-text", "Copy")
+                        self.split
+                            .header_button("logs-copy-text", cx)
+                            .label("Copy")
+                            .compact()
                             .on_click(cx.listener(move |this, _, _, cx| this.copy_text(seq, cx))),
                     )
                     .child(
-                        button("logs-copy-json", "Copy as JSON")
+                        self.split
+                            .header_button("logs-copy-json", cx)
+                            .label("Copy as JSON")
+                            .compact()
                             .on_click(cx.listener(move |this, _, _, cx| this.copy_json(seq, cx))),
                     )
-                    .child(button("logs-details-close", "Close").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.close_details(cx);
-                        },
-                    ))),
+                    .child(
+                        self.split
+                            .header_button("logs-details-close", cx)
+                            .label("Close")
+                            .compact()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_details(cx);
+                                // The button is leaving the tree, so focus goes back to the list.
+                                window.focus(&this.focus_handle(), cx);
+                            })),
+                    ),
             )
             .child(
                 div()

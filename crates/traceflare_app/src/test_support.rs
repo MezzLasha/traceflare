@@ -267,6 +267,21 @@ pub fn exists(cx: &mut VisualTestContext, id: &'static str) -> bool {
     })
 }
 
+/// The bounds of the test-supported element `id` in the next rendered frame. Panics when there is
+/// no such element.
+pub fn bounds_of(
+    cx: &mut VisualTestContext,
+    id: &'static str,
+) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(id)
+            .unwrap_or_else(|| panic!("no element {id:?} on screen"))
+            .bounds()
+    })
+}
+
 /// Presses `mac` on macOS and `other` elsewhere, then lets the app settle.
 pub fn press(cx: &mut VisualTestContext, mac: &'static str, other: &'static str) {
     cx.simulate_keystrokes(platform(mac, other));

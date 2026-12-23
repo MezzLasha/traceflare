@@ -1,33 +1,34 @@
-//! The Logs details pane: a record's metadata, its Flutter error sections and its full message
-//! in a virtualised list, with Copy and Copy as JSON.
+//! The Logs details pane: a fixed row with Copy and Copy as JSON, and under it collapsible
+//! sections for a record's metadata, its Flutter error and its full message.
 
 use super::model::{line_at, line_starts, shown_highlights};
 use super::view::{LogsView, format_time, level_color};
 use crate::nav::{Location, Page, Selection, Tool};
 use crate::tools::OpenLocation;
+use crate::tools::details_scroll::{ScrollIds, ScrollState, Section, details_scroll};
 use crate::tools::related::{Kind, RelatedState, RelatedView, link, status_label};
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
-    TestSupportExt as _, UniformListScrollHandle, div, relative, uniform_list,
+    TestSupportExt as _, Window, div, relative,
 };
 use serde::Serialize;
 use std::ops::Range;
 use std::sync::Arc;
-use traceflare_store::logs::LogRow;
+use traceflare_store::logs::{ErrorDetail, LogRow};
 use traceflare_store::time::EntryId;
 use traceflare_ui::theme::TokensExt as _;
-use traceflare_ui::tokens::{alpha, font, layout, row, space};
+use traceflare_ui::tokens::{Palette, alpha, font, layout, row, space};
 
 /// A record across sessions: run ids restart at 1 in every session, so an id alone is not unique.
 pub(super) type RecordKey = (u64, EntryId);
 
-/// The details pane's per-record caches and scroll positions.
+/// The details pane's scroll area and per-record caches.
 pub(super) struct DetailsState {
     /// The record the line index is for, and where each of its lines starts.
     lines: Option<(RecordKey, Arc<Vec<u32>>)>,
-    message_scroll: UniformListScrollHandle,
-    stack_scroll: UniformListScrollHandle,
+    /// The sections' scroll area, with the sections the user collapsed.
+    scroll: ScrollState,
     /// The frame and requests around the selected record, computed off the UI thread.
     pub(super) related: RelatedState,
 }
@@ -36,8 +37,12 @@ impl Default for DetailsState {
     fn default() -> Self {
         Self {
             lines: None,
-            message_scroll: UniformListScrollHandle::new(),
-            stack_scroll: UniformListScrollHandle::new(),
+            scroll: ScrollState::new(ScrollIds {
+                scroll: "logs-details-scroll",
+                section: "logs-section",
+                heading: "details-section",
+                pinned: "logs-pinned",
+            }),
             related: RelatedState::default(),
         }
     }
@@ -120,30 +125,14 @@ impl LogsView {
         }));
     }
 
-    fn render_related(
-        &self,
-        view: &RelatedView,
-        t: &traceflare_ui::tokens::Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let muted = |id: &'static str, text: &'static str| {
-            div()
-                .id(id)
-                .test_support()
-                .aria_label(text)
-                .text_size(font::LABEL)
-                .font_weight(font::SEMIBOLD)
-                .text_color(Hsla::from(t.text_muted))
-                .child(text)
-        };
+    fn render_related(&self, view: &RelatedView, cx: &mut Context<Self>) -> AnyElement {
+        let t = *cx.tokens();
         let mut block = div()
             .id("logs-related")
             .test_support()
             .flex()
             .flex_col()
-            .flex_none()
-            .gap(space::S2)
-            .child(muted("logs-related-heading", "Related"));
+            .gap(space::S2);
         match view.frame {
             Some(f) => {
                 let id = f.id;
@@ -151,7 +140,7 @@ impl LogsView {
                     link(
                         "logs-related-frame".into(),
                         format!("Frame #{} \u{b7} {}", f.number, status_label(f.status)),
-                        t,
+                        &t,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_related(Tool::Performance, Selection::Frame(id), cx)
@@ -170,14 +159,23 @@ impl LogsView {
             }
         }
         if !view.requests.is_empty() {
-            block = block.child(muted("logs-related-requests-heading", "Requests in flight"));
+            block = block.child(
+                div()
+                    .id("logs-related-requests-heading")
+                    .test_support()
+                    .aria_label("Requests in flight")
+                    .text_size(font::LABEL)
+                    .font_weight(font::SEMIBOLD)
+                    .text_color(Hsla::from(t.text_muted))
+                    .child("Requests in flight"),
+            );
             for (i, r) in view.requests.iter().enumerate() {
                 let id = r.id;
                 block = block.child(
                     link(
                         format!("logs-related-request-{i}").into(),
                         r.text.clone(),
-                        t,
+                        &t,
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_related(Tool::Network, Selection::Request(id), cx)
@@ -227,7 +225,11 @@ impl LogsView {
             .into_any_element()
     }
 
-    pub(super) fn render_details(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_details(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = *cx.tokens();
         let shell = div()
             .id("logs-details")
@@ -235,18 +237,20 @@ impl LogsView {
             .size_full()
             .flex()
             .flex_col()
-            .gap(space::S8)
-            .p(space::S12)
             .border_l(layout::BORDER)
             .border_color(Hsla::from(t.border))
             .bg(Hsla::from(t.surface))
             .text_size(font::BODY)
-            .text_color(Hsla::from(t.text));
+            .text_color(Hsla::from(t.text))
+            // A click would focus the pane; the list keeps the keys instead.
+            .on_any_mouse_down(|_, window, _| window.prevent_default());
+        let snap = self.snap.clone();
         let rec = self
             .selected
-            .and_then(|seq| self.snap.logs.get_row(seq as usize));
+            .and_then(|seq| snap.logs.get_row(seq as usize));
         let (Some(seq), Some(rec)) = (self.selected, rec) else {
             return shell
+                .p(space::S12)
                 .child(
                     div()
                         .text_color(Hsla::from(t.text_muted))
@@ -254,205 +258,123 @@ impl LogsView {
                 )
                 .into_any_element();
         };
-        if self.details.lines.as_ref().map(|l| l.0) != Some((self.snap.session, rec.id)) {
-            self.details.lines =
-                Some(((self.snap.session, rec.id), Arc::new(line_starts(rec.text))));
-            self.details.message_scroll = UniformListScrollHandle::new();
-            self.details.stack_scroll = UniformListScrollHandle::new();
+        let key = (snap.session, rec.id);
+        if self.details.lines.as_ref().map(|l| l.0) != Some(key) {
+            self.details.lines = Some((key, Arc::new(line_starts(rec.text))));
+            self.details.scroll.reset();
         }
         let line_count = self.details.lines.as_ref().map_or(0, |(_, l)| l.len());
-        let run = format!("Run {}", rec.id.run.0);
-        let logger = if rec.logger.is_empty() {
-            "\u{2014}".to_string()
-        } else {
-            rec.logger.to_string()
-        };
-        let level_colour = level_color(rec.level, &t);
-        let level = rec.level.label();
-        let source = rec.source.label();
-        let time = format_time(rec.time);
-        let clamped = rec.clamped;
-        let error = rec.error.cloned();
-        let related = self
-            .details
-            .related
-            .view(self.snap.session, rec.id)
-            .map(|v| self.render_related(&v, &t, cx));
 
-        let meta = |id: &'static str, key: &'static str, value: String, colour: Hsla| {
-            div()
-                .flex()
-                .gap(space::S8)
-                .child(
-                    div()
-                        .flex_none()
-                        .w(table_key_width())
-                        .text_color(Hsla::from(t.text_muted))
-                        .child(key),
-                )
-                .child(
-                    div()
-                        .id(id)
-                        .test_support()
-                        .aria_label(SharedString::from(value.clone()))
-                        .min_w_0()
-                        .text_color(colour)
-                        .child(value),
-                )
-        };
-        let heading = |id: &'static str, title: &'static str| {
-            div()
-                .id(id)
-                .test_support()
-                .aria_label(title)
-                .text_size(font::LABEL)
-                .font_weight(font::SEMIBOLD)
-                .text_color(Hsla::from(t.text_muted))
-                .child(title)
-        };
-
-        let mut body = shell
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(space::S4)
+            .p(space::S12)
+            .border_b(layout::BORDER)
+            .border_color(Hsla::from(t.border))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S4)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .font_weight(font::SEMIBOLD)
-                            .child("Details"),
-                    )
-                    .child(
-                        self.split
-                            .header_button("logs-copy-text", cx)
-                            .label("Copy")
-                            .compact()
-                            .on_click(cx.listener(move |this, _, _, cx| this.copy_text(seq, cx))),
-                    )
-                    .child(
-                        self.split
-                            .header_button("logs-copy-json", cx)
-                            .label("Copy as JSON")
-                            .compact()
-                            .on_click(cx.listener(move |this, _, _, cx| this.copy_json(seq, cx))),
-                    )
-                    .child(
-                        self.split
-                            .header_button("logs-details-close", cx)
-                            .label("Close")
-                            .compact()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_details(cx);
-                                // The button is leaving the tree, so focus goes back to the list.
-                                window.focus(&this.focus_handle(), cx);
-                            })),
-                    ),
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .font_weight(font::SEMIBOLD)
+                    .child("Details"),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(space::S2)
-                    .child(meta("details-time", "Time", time, Hsla::from(t.text)))
-                    .child(meta(
-                        "details-level",
-                        "Level",
-                        level.to_string(),
-                        level_colour,
-                    ))
-                    .child(meta(
-                        "details-source",
-                        "Source",
-                        source.to_string(),
-                        Hsla::from(t.text),
-                    ))
-                    .child(meta("details-logger", "Logger", logger, Hsla::from(t.text)))
-                    .child(meta("details-run", "Run", run, Hsla::from(t.text)))
-                    .children(clamped.then(|| {
-                        div()
-                            .id("details-clamped")
-                            .test_support()
-                            .aria_label("Before TraceFlare connected")
-                            .text_size(font::LABEL)
-                            .text_color(Hsla::from(t.text_muted))
-                            .child("Before TraceFlare connected")
+                self.split
+                    .header_button("logs-copy-text", cx)
+                    .label("Copy")
+                    .compact()
+                    .on_click(cx.listener(move |this, _, _, cx| this.copy_text(seq, cx))),
+            )
+            .child(
+                self.split
+                    .header_button("logs-copy-json", cx)
+                    .label("Copy as JSON")
+                    .compact()
+                    .on_click(cx.listener(move |this, _, _, cx| this.copy_json(seq, cx))),
+            )
+            .child(
+                self.split
+                    .header_button("logs-details-close", cx)
+                    .label("Close")
+                    .compact()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_details(cx);
+                        // The button is leaving the tree, so focus goes back to the list.
+                        window.focus(&this.focus_handle(), cx);
                     })),
-            )
-            .children(related);
+            );
 
-        if let Some(err) = error {
-            body = body
-                .child(heading("details-section-summary", "Summary"))
-                .child(
-                    div()
-                        .id("details-summary")
-                        .test_support()
-                        .aria_label(SharedString::from(err.summary.clone()))
-                        .child(err.summary.clone()),
-                );
+        let overview = overview_body(&rec, &t);
+        let id = rec.id;
+        let mut sections: Vec<Section<Self>> = vec![
+            Section::new("overview", "Overview", move |_, _| overview),
+            // Filled in once the background job has run.
+            Section::new("related", "Related", move |this: &mut Self, cx| match this
+                .details
+                .related
+                .view(this.snap.session, id)
+            {
+                Some(view) => this.render_related(&view, cx),
+                None => div().into_any_element(),
+            }),
+        ];
+        if let Some(err) = rec.error {
+            let summary = SharedString::from(err.summary.clone());
+            let summary = div()
+                .id("details-summary")
+                .test_support()
+                .aria_label(summary.clone())
+                .child(summary)
+                .into_any_element();
+            sections.push(Section::new("summary", "Summary", move |_, _| summary));
             if err.widget.is_some() || err.location.is_some() {
-                body = body.child(heading("details-section-widget", "Caused by widget"));
-                if let Some(widget) = err.widget.clone() {
-                    body = body.child(
-                        div()
-                            .id("details-widget")
-                            .test_support()
-                            .aria_label(SharedString::from(widget.clone()))
-                            .font_family(font::MONO)
-                            .text_size(font::DENSE)
-                            .child(widget),
-                    );
-                }
-                if let Some(location) = err.location.clone() {
-                    body = body.child(
-                        div()
-                            .id("details-location")
-                            .test_support()
-                            .aria_label(SharedString::from(location.clone()))
-                            .font_family(font::MONO)
-                            .text_size(font::DENSE)
-                            .text_color(Hsla::from(t.text_muted))
-                            .child(location),
-                    );
-                }
+                let widget = widget_body(err, &t);
+                sections.push(Section::new("widget", "Caused by widget", move |_, _| {
+                    widget
+                }));
             }
-            if !err.stack.is_empty() {
-                let frames = err.stack.len();
-                body = body
-                    .child(heading("details-section-stack", "Stack trace"))
-                    .child(
-                        div().h(row::LOG * frames.min(10) as f32).flex_none().child(
-                            uniform_list(
-                                "logs-details-stack",
-                                frames,
-                                cx.processor(|this, range: Range<usize>, _w, cx| {
-                                    this.render_stack_rows(range, cx)
-                                }),
-                            )
-                            .track_scroll(&self.details.stack_scroll)
-                            .size_full(),
-                        ),
-                    );
+            let frames = err.stack.len();
+            if frames > 0 {
+                sections.push(Section::new(
+                    "stack",
+                    "Stack trace",
+                    move |this: &mut Self, cx| {
+                        let rows = cx.processor(|this, range: Range<usize>, _w, cx| {
+                            this.render_stack_rows(range, cx)
+                        });
+                        this.details
+                            .scroll
+                            .lines("logs-details-stack", "stack", frames, rows)
+                            .into_any_element()
+                    },
+                ));
             }
         }
-        body.child(heading("details-section-message", "Message"))
-            .child(
-                div().flex_1().min_h_0().child(
-                    uniform_list(
-                        "logs-details-lines",
-                        line_count,
-                        cx.processor(|this, range: Range<usize>, _w, cx| {
-                            this.render_detail_lines(range, cx)
-                        }),
-                    )
-                    .track_scroll(&self.details.message_scroll)
-                    .size_full(),
-                ),
-            )
-            .into_any_element()
+        sections.push(Section::new(
+            "message",
+            "Message",
+            move |this: &mut Self, cx| {
+                let rows = cx.processor(|this, range: Range<usize>, _w, cx| {
+                    this.render_detail_lines(range, cx)
+                });
+                this.details
+                    .scroll
+                    .lines("logs-details-lines", "message", line_count, rows)
+                    .into_any_element()
+            },
+        ));
+        let scroll = details_scroll(
+            self,
+            |this| &mut this.details.scroll,
+            |this| &this.split,
+            sections,
+            window,
+            cx,
+        );
+        shell.child(header).child(scroll).into_any_element()
     }
 
     fn mono_row() -> gpui_kit::Div {
@@ -548,6 +470,92 @@ impl LogsView {
             .map(|m| shown_highlights(text, m))
             .unwrap_or_default()
     }
+}
+
+fn overview_body(rec: &LogRow<'_>, t: &Palette) -> AnyElement {
+    let meta = |id: &'static str, key: &'static str, value: String, colour: Hsla| {
+        div()
+            .flex()
+            .gap(space::S8)
+            .child(
+                div()
+                    .flex_none()
+                    .w(table_key_width())
+                    .text_color(Hsla::from(t.text_muted))
+                    .child(key),
+            )
+            .child(
+                div()
+                    .id(id)
+                    .test_support()
+                    .aria_label(SharedString::from(value.clone()))
+                    .min_w_0()
+                    .text_color(colour)
+                    .child(value),
+            )
+    };
+    let text = Hsla::from(t.text);
+    let logger = if rec.logger.is_empty() {
+        "\u{2014}"
+    } else {
+        rec.logger
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(space::S2)
+        .child(meta("details-time", "Time", format_time(rec.time), text))
+        .child(meta(
+            "details-level",
+            "Level",
+            rec.level.label().to_string(),
+            level_color(rec.level, t),
+        ))
+        .child(meta(
+            "details-source",
+            "Source",
+            rec.source.label().to_string(),
+            text,
+        ))
+        .child(meta("details-logger", "Logger", logger.to_string(), text))
+        .child(meta(
+            "details-run",
+            "Run",
+            format!("Run {}", rec.id.run.0),
+            text,
+        ))
+        .children(rec.clamped.then(|| {
+            div()
+                .id("details-clamped")
+                .test_support()
+                .aria_label("Before TraceFlare connected")
+                .text_size(font::LABEL)
+                .text_color(Hsla::from(t.text_muted))
+                .child("Before TraceFlare connected")
+        }))
+        .into_any_element()
+}
+
+fn widget_body(err: &ErrorDetail, t: &Palette) -> AnyElement {
+    let mono = |id: &'static str, text: &str, colour: Hsla| {
+        div()
+            .id(id)
+            .test_support()
+            .aria_label(SharedString::from(text.to_string()))
+            .font_family(font::MONO)
+            .text_size(font::DENSE)
+            .text_color(colour)
+            .child(text.to_string())
+    };
+    let widget = err.widget.as_deref();
+    let location = err.location.as_deref();
+    div()
+        .flex()
+        .flex_col()
+        .gap(space::S8)
+        .children(widget.map(|w| mono("details-widget", w, Hsla::from(t.text))))
+        .children(location.map(|l| mono("details-location", l, Hsla::from(t.text_muted))))
+        .into_any_element()
 }
 
 fn table_key_width() -> gpui_kit::Pixels {

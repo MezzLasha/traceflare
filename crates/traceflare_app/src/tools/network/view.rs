@@ -3248,7 +3248,7 @@ mod tests {
         cx.run_until_parked();
         frame(cx);
         let now = view.read_with(cx, |v, _| v.selected());
-        assert_eq!(now, Some(before + 1), "{key} after a click on {after}");
+        assert_eq!(now, Some(before + 1), "{key} after {after}");
         let shown = text_of(cx, "net-details-url").expect("the details are open");
         assert!(shown.contains(&format!("/item/{}?", before + 1)), "{shown}");
     }
@@ -3266,7 +3266,7 @@ mod tests {
                     target == "net-sec-overview",
                     "only the heading's click toggles its section"
                 );
-                moves_the_selection(&view, cx, key, target);
+                moves_the_selection(&view, cx, key, &format!("a click on {target}"));
             }
         }
         // Any button, not only the left one.
@@ -3668,5 +3668,192 @@ mod tests {
             assert_eq!(present(cx, "net-details-overlay"), width == 960.);
             assert!(focused(cx, "net-sec-request-headers"), "at {width}");
         }
+    }
+
+    /// Like [`open_from_the_list`] with three requests, the first of them failed, fed by a live
+    /// session.
+    fn open_on_a_failed_request(
+        cx: &mut TestAppContext,
+        width: f32,
+    ) -> (
+        gpui_kit::Entity<NetworkView>,
+        &mut VisualTestContext,
+        crate::test_support::FakeHandle,
+        traceflare_store::SessionWriter,
+        RunId,
+    ) {
+        use gpui_kit::{px, size};
+        let (_shell, view, cx, h, w, run) = connected_with(cx, |w, run| {
+            put(w, run, 0, |u| u.error = Some("refused".into()));
+            put(w, run, 1, |_| {});
+            put(w, run, 2, |_| {});
+        });
+        cx.simulate_resize(size(px(width), px(1000.)));
+        cx.run_until_parked();
+        frame(cx);
+        let list = view.read_with(cx, |v, cx| v.focus_handle(cx));
+        cx.update(|window, cx| window.focus(&list, cx));
+        frame(cx);
+        (view, cx, h, w, run)
+    }
+
+    fn settle(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        frame(cx);
+    }
+
+    /// `j` moves the selection to the next request and a tool shortcut leaves Network.
+    fn keys_work(view: &gpui_kit::Entity<NetworkView>, cx: &mut VisualTestContext, after: &str) {
+        moves_the_selection(view, cx, "j", after);
+        press(cx, "cmd-5", "ctrl-5");
+        settle(cx);
+        assert!(
+            !present(cx, "net-list"),
+            "Cmd-5 leaves Network after {after}"
+        );
+    }
+
+    fn the_palette_leaves_the_error_behind_at(cx: &mut TestAppContext, width: f32) {
+        let (view, cx, ..) = open_on_a_failed_request(cx, width);
+        tab_to(cx, "net-sec-error");
+        press(cx, "cmd-k", "ctrl-k");
+        settle(cx);
+        cx.simulate_input("item/1");
+        settle(cx);
+        cx.simulate_keystrokes("enter");
+        settle(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.selected()), Some(1));
+        assert!(!present(cx, "net-sec-error"));
+        keys_work(&view, cx, "the palette opened another request");
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_palette_leaves_the_focused_error_beside_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_palette_leaves_the_error_behind_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_palette_leaves_the_focused_error_over_the_list(cx: &mut TestAppContext) {
+        the_palette_leaves_the_error_behind_at(cx, 960.);
+    }
+
+    fn the_error_goes_under_the_palette_at(cx: &mut TestAppContext, width: f32) {
+        let (view, cx, h, mut w, run) = open_on_a_failed_request(cx, width);
+        tab_to(cx, "net-sec-error");
+        press(cx, "cmd-k", "ctrl-k");
+        settle(cx);
+        put(&mut w, run, 0, |_| {});
+        h.snaps.send(w.publish()).unwrap();
+        settle(cx);
+        assert!(!present(cx, "net-sec-error"), "the error went");
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        keys_work(&view, cx, "the palette closed");
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_focused_error_goes_under_the_palette_beside_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_error_goes_under_the_palette_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_focused_error_goes_under_the_palette_over_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_error_goes_under_the_palette_at(cx, 960.);
+    }
+
+    fn the_error_is_focused_and_gone_in_one_frame_at(cx: &mut TestAppContext, width: f32) {
+        let (view, cx, ..) = open_on_a_failed_request(cx, width);
+        tab_to(cx, "net-sec-overview");
+        cx.update(|window, cx| {
+            // The next Tab stop is the error heading; no frame is drawn with it focused.
+            window.focus_next(cx);
+            view.update(cx, |v, cx| v.select_next(cx));
+        });
+        settle(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.selected()), Some(1));
+        assert!(!present(cx, "net-sec-error"));
+        keys_work(&view, cx, "the error was focused and gone at once");
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_when_the_error_is_focused_and_gone_in_one_frame_beside_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_error_is_focused_and_gone_in_one_frame_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_when_the_error_is_focused_and_gone_in_one_frame_over_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_error_is_focused_and_gone_in_one_frame_at(cx, 960.);
+    }
+
+    #[gpui_kit::test]
+    fn focus_that_moved_after_the_frame_was_drawn_stays_there(cx: &mut TestAppContext) {
+        let (view, cx, ..) = open_on_a_failed_request(cx, 1280.);
+        tab_to(cx, "net-sec-error");
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.select_next(cx));
+            // A frame drawn inside an input event, which then moves the focus.
+            window.refresh();
+            window.draw(cx).clear(cx);
+            view.update(cx, |v, cx| v.focus_search(window, cx));
+        });
+        settle(cx);
+        assert!(!present(cx, "net-sec-error"));
+        assert!(cx.update(|window, cx| view.read(cx).filter_focused(window, cx)));
+    }
+
+    /// Back to no selection with `control` focused: the pane shows its placeholder beside the
+    /// list, or closes over it.
+    fn the_selection_clears_under_at(cx: &mut TestAppContext, control: &str, width: f32) {
+        use gpui_kit::component::WindowExt as _;
+        let (view, cx) = open_from_the_list(cx, 3, width);
+        tab_to(cx, control);
+        press(cx, "cmd-[", "ctrl-[");
+        settle(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.selected()), None);
+        assert_eq!(present(cx, "net-details"), width == 1280.);
+        press(cx, "cmd-k", "ctrl-k");
+        settle(cx);
+        let palette = cx.update(|window, cx| window.has_active_dialog(cx));
+        assert!(palette, "Cmd-K opens the palette after {control} went");
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        cx.simulate_keystrokes("j");
+        settle(cx);
+        let selected = view.read_with(cx, |v, _| v.selected());
+        assert!(
+            selected.is_some(),
+            "j selects a request after {control} went"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_selection_clears_under_a_focused_heading_beside_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_selection_clears_under_at(cx, "net-sec-timing", 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_selection_clears_under_a_focused_header_button_beside_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_selection_clears_under_at(cx, "net-copy-url", 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn keys_work_after_the_selection_clears_under_a_focused_heading_over_the_list(
+        cx: &mut TestAppContext,
+    ) {
+        the_selection_clears_under_at(cx, "net-sec-timing", 960.);
     }
 }

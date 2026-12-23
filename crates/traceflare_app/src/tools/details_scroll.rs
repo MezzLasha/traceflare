@@ -405,15 +405,6 @@ pub(crate) fn details_scroll<V: 'static>(
     let t = *cx.tokens();
     let ids = state(this).ids;
     let frame = state(this).frame.clone();
-    // A section can go away under the focus, as Error does on another request, and keys sent
-    // to what is not drawn reach no handler.
-    let gone = frame
-        .borrow()
-        .focused
-        .filter(|key| sections.iter().all(|s| s.key != *key));
-    if gone.is_some_and(|key| split(this).pane_focus(key, cx).is_focused(window)) {
-        split(this).focus_container(window, cx);
-    }
     let mut column = div()
         .id(ids.scroll)
         .test_support()

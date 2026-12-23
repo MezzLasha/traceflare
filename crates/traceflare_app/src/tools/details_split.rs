@@ -140,13 +140,6 @@ impl DetailsSplit {
             .clone()
     }
 
-    /// Moves the focus to the pane itself, when what had it in the pane is gone.
-    pub(crate) fn focus_container(&self, window: &mut Window, cx: &mut App) {
-        if let Some((_, handle)) = self.pane_focus.borrow().as_ref() {
-            window.focus(handle, cx);
-        }
-    }
-
     pub(crate) fn header_button(&self, id: &'static str, cx: &App) -> Button {
         Button::new(id).track_focus(&self.pane_focus(id, cx))
     }
@@ -158,7 +151,8 @@ impl DetailsSplit {
 
     /// `list` alone, beside `pane`, or under `pane`, by [`Self::layout`]. If the pane holds focus,
     /// a layout switch keeps it on the same control or moves it to the new pane container.
-    /// Closing moves it to `list_focus`.
+    /// Closing moves it to `list_focus`, and so does a focused control or heading that the pane
+    /// no longer draws.
     pub fn render<V: 'static>(
         &self,
         list: AnyElement,
@@ -195,6 +189,26 @@ impl DetailsSplit {
                 let target = pane_focus.as_ref().map_or(list_focus, |(_, handle)| handle);
                 window.focus(target, cx);
             }
+        }
+        // A heading or a button can go with its record while it has the focus, or get the focus
+        // back from the palette after it went, and keys sent to what is not drawn reach no
+        // handler. Only the drawn frame tells: a pane may be a cached view, built after this.
+        let focused = self
+            .pane_handles
+            .borrow()
+            .values()
+            .find(|handle| handle.is_focused(window))
+            .cloned();
+        if let Some(control) = focused {
+            let pane = pane_focus.as_ref().map(|(_, handle)| handle.clone());
+            let list = list_focus.clone();
+            window.defer(cx, move |window, cx| {
+                if control.is_focused(window)
+                    && !pane.is_some_and(|pane| pane.contains(&control, window))
+                {
+                    window.focus(&list, cx);
+                }
+            });
         }
         let pane = pane.zip(pane_focus.as_ref());
 
@@ -1191,6 +1205,44 @@ mod tests {
             frame(cx);
             assert_eq!(focused(cx), close, "palette returns focus to Close");
             assert_eq!(case.focused_control(cx), Some(case.close()));
+        }
+    }
+
+    per_list_tool! {
+        fn clearing_the_selection_under_a_header_button_leaves_keys_in_the_list(case, cx) {
+            let (shell, cx) = case.open(cx, 1280.);
+            case.focus_list(&shell, cx);
+            assert!(case.tab_to(case.close(), 12, cx));
+            let to = Location {
+                page: match case {
+                    Case::Logs => Page::Tool(Tool::Logs),
+                    _ => Page::Tool(Tool::Network),
+                },
+                selection: None,
+                range: None,
+            };
+            shell.update_in(cx, |s, w, cx| s.navigate(to, w, cx));
+            cx.run_until_parked();
+            frame(cx);
+            assert!(exists(cx, case.pane()), "{case:?}: the placeholder is shown");
+            assert!(case.list_focused(&shell, cx), "{case:?}");
+        }
+    }
+
+    per_tool! {
+        fn a_header_button_keeps_focus_while_only_the_page_redraws(case, cx) {
+            let (shell, cx) = case.open(cx, 1280.);
+            case.focus_list(&shell, cx);
+            assert!(case.tab_to(case.close(), 12, cx));
+            // Performance builds its pane in a cached view, so this redraws the page without it.
+            shell.update(cx, |s, cx| match case {
+                Case::Network => s.network_view().update(cx, |_, cx| cx.notify()),
+                Case::Logs => s.logs_view().update(cx, |_, cx| cx.notify()),
+                Case::Performance => s.performance_view().update(cx, |_, cx| cx.notify()),
+            });
+            cx.run_until_parked();
+            frame(cx);
+            assert_eq!(case.focused_control(cx), Some(case.close()), "{case:?}");
         }
     }
 

@@ -21,10 +21,11 @@ heading focus handles come from `DetailsSplit`, and Esc needs no new code.
   section layout, moves the offset to keep the anchor, lets the `div` prepaint, then picks and places the pinned
   heading. All of this happens in one frame (R7 to R10, R12 to R17).
 - Both live in a new `tools/details_scroll.rs` with one state struct, `ScrollState`, that each pane's `DetailsState`
-  owns. Network and Logs pass a list of sections; Memory and Performance do not change.
+  owns. Network and Logs pass a list of sections; Memory and Performance do not use it.
 - Headings become focusable tab stops with the 2 px ring, and Enter and Space go through GPUI's keyboard click. Their
   focus handles live in `DetailsSplit` beside the header buttons' handles, so a heading keeps focus across a layout
-  switch. Esc already closes the pane and returns focus to the list through PR 8's code (R19 to R22).
+  switch. Esc already closes the pane and returns focus to the list through PR 8's code (R19 to R22). A focused
+  heading or header button that is no longer drawn hands the focus to the list.
 - No new tokens. `layout::FOCUS_RING` gets its first user.
 - The two FLAGs of stage 2 are settled (§10): R26 is narrowed to the shell chrome, and R7's test follows R8.
 
@@ -95,7 +96,8 @@ Rows keep today's look: `mono_row()`, `.truncate()`, the 2,000 or 4,096 characte
 ### Where it lives
 
 `tools/details_scroll.rs`, beside `tools/details_split.rs` and `tools/related.rs`, declared in `tools/mod.rs`. It is
-the first custom `Element` in the repo (source: no `impl Element for` under `crates/`). `DetailsSplit` does not change.
+the first custom `Element` in the repo (source: no `impl Element for` under `crates/`). `DetailsSplit` keeps the
+headings' focus handles and takes the focus off whatever the pane stops drawing (§6).
 
 ### State
 
@@ -121,13 +123,13 @@ pub(crate) struct ScrollState {
 
 #[derive(Default)]
 struct Frame {
-    layout: Vec<(&'static str, LayoutId)>,               // this frame's sections, from `Probe`
+    sections: Vec<(&'static str, LayoutId)>,             // this frame's sections, from `Probe`
+    headings: Vec<(&'static str, LayoutId)>,             // this frame's heading rows, from `Probe`
     lines: Vec<(&'static str, LayoutId, usize)>,         // this frame's `Lines`
     geometry: Vec<SectionBox>,                           // content-space boxes at the last prepaint
-    anchor: Anchor,                                      // §4
     pending: Option<Target>,                             // §4
-    pinned: Option<(&'static str, Pixels)>,              // last pinned section and its y, for toggles
-    focused: Option<&'static str>,                       // last focused heading, for R20
+    pinned: Option<(&'static str, Pixels, Pixels)>,      // last pinned section, its y and height
+    focused: Option<&'static str>,                       // heading focused at the last prepaint, for R20
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -140,25 +142,20 @@ impl ScrollState {
     pub fn is_collapsed(&self, key: &'static str) -> bool;
     /// Back to the top on the next frame (R14, R17).
     pub fn reset(&mut self);
-    /// Scrolls `key`'s heading to the top edge on the next frame. Used by tests to reach a body (§7).
-    pub fn reveal(&mut self, key: &'static str);
-    /// A `Lines` element for section `key`.
-    pub fn lines<V: 'static>(
+    /// A `Lines` element for section `key`; `build` is what `cx.processor` gives.
+    pub fn lines(
         &self,
         id: impl Into<ElementId>,
         key: &'static str,
         count: usize,
-        build: impl Fn(&mut V, Range<usize>, &mut Window, &mut Context<V>) -> Vec<AnyElement> + 'static,
-        cx: &mut Context<V>,
-    ) -> AnyElement;
+        build: impl Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static,
+    ) -> Lines;
 }
 
 /// One section as a pane describes it.
 pub(crate) struct Section<V> {
     pub key: &'static str,
     pub title: &'static str,
-    /// The heading's focus handle, from `DetailsSplit::pane_focus(key)`, so focus on it survives a layout switch (§6).
-    pub focus: FocusHandle,
     /// A button at the end of the heading, such as Copy body. Drawn in the pinned heading too (R10).
     pub action: Option<HeadingAction<V>>,
     /// Called only when the section is expanded.
@@ -171,17 +168,21 @@ pub(crate) struct HeadingAction<V> {
     pub run: Rc<dyn Fn(&mut V, &mut Context<V>)>,
 }
 
+// `Section::new(key, title, content)` makes a section without an action.
+
 /// The scroll area: the sections in one scrolling column, and the pinned heading over it.
 pub(crate) fn details_scroll<V: 'static>(
     this: &mut V,
     state: fn(&mut V) -> &mut ScrollState, // like `RelatedState::sync`'s accessor (source: `network/details.rs:286-293`)
+    split: fn(&V) -> &DetailsSplit,                  // the headings' focus handles, `pane_focus(key)`
     sections: Vec<Section<V>>,
+    window: &mut Window,
     cx: &mut Context<V>,
 ) -> AnyElement;
 ```
 
 `details_scroll` builds, for each section, a `Probe` (a pass-through element that records its `LayoutId` in
-`Frame::layout` during `request_layout`) around
+`Frame::sections` during `request_layout`; the heading row has a `Probe` of its own, into `Frame::headings`) around
 `div#{section}-{key} { heading row, content when expanded }`. It puts them in
 `div#{scroll}.overflow_y_scroll().track_scroll(&handle)`, and returns a `DetailsScroll` element that holds that `div`,
 the shared `frame`, and a `cx.processor` closure that builds the pinned copy of section `i` on request. The pinned copy
@@ -191,8 +192,8 @@ The heading row is one builder for both places:
 
 ```rust
 enum Slot { InFlow, Pinned }
-fn heading<V: 'static>(ids: ScrollIds, key, title, collapsed: bool, focused: bool, action: Option<&HeadingAction<V>>,
-                       slot: Slot, state: fn(&mut V) -> &mut ScrollState, cx: &mut Context<V>) -> AnyElement;
+fn heading<V: 'static>(state: fn(&mut V) -> &mut ScrollState, ids: ScrollIds, head: Head<V>, // key, title, focus, action
+                       collapsed: bool, slot: Slot, window: &Window, cx: &mut Context<V>) -> Div;
 ```
 
 It draws a chevron and the title, then the action button, with `px(S12) py(S8)`, so that a section's top is its heading's
@@ -202,12 +203,12 @@ with the heading it covers.
 
 ### What each pane passes in
 
-- **Network** (`network/details.rs`): `section()` becomes a `Section` list in the same order (R4), each with
-  `focus: self.split.pane_focus(key, cx)`. The two body
+- **Network** (`network/details.rs`): `section()` becomes a `Section` list in the same order (R4), and
+  `details_scroll` gets `|this| &this.split`. The two body
   sections get a `HeadingAction` with today's Copy body ids, and their content ends in `state.lines("net-body-lines",
   "response-body", n, ...)` in place of the capped `uniform_list` (source: `network/details.rs:1045-1075`). `BODY_ROWS`
   and `DetailsState::scroll: [UniformListScrollHandle; 2]` go. `DetailsState::collapsed` moves into `ScrollState`.
-- **Logs** (`logs/details.rs`): §5, with focus handles from `self.split.pane_focus(key, cx)` as in Network.
+- **Logs** (`logs/details.rs`): §5, with `|this| &this.split` as in Network. A pane passes no focus handles.
 
 ## 3. The pinned heading (R7 to R11, R20)
 
@@ -258,7 +259,8 @@ enum Target {
 }
 ```
 
-**Each prepaint.** `DetailsScroll::request_layout` clears `Frame::layout` and `Frame::lines`, so they hold only this
+**Each prepaint.** `DetailsScroll::request_layout` clears `Frame::sections`, `Frame::headings` and
+`Frame::lines`, so they hold only this
 frame's ids. Step (1) reads `window.layout_bounds(id)` for every `Probe` and `Lines` id recorded this frame.
 `DetailsScroll` itself is not scrolled, so these are unscrolled positions, and subtracting the area's top gives content
 space (spike S1; the `div` pushes its offset only around its children, source: `div.rs:2437-2450`). Step (2) then picks
@@ -335,11 +337,12 @@ PR 8 changed the pane's focus code after stage 2: header buttons keep their focu
 (`header_buttons`, source: PR 8 `details_split.rs:80`, `96-100`), the overlay binds Tab and Shift+Tab in the covered
 body and traps focus inside the overlay (`details_split.rs:23-32`, `185-205`, `215-240`), and `DetailsSplit::render`
 takes the list's focus handle and moves focus there when the pane closes with focus inside it (`110-145`). The design
-below uses that code as it is. Spike S4 measured every claim here on PR 8's head with focusable Network headings.
+below builds on that code. Spike S4 measured every claim here on PR 8's head with focusable Network headings.
 
 - **Focus handles.** `DetailsSplit` keeps one map of handles that the pane draws in both layouts. Its `header_buttons`
   map becomes `pane_handles`, and a new `pane_focus(id, cx) -> FocusHandle` returns the stored handle, made on first use.
-  `header_button(id, cx)` builds on it. Each heading row uses `split.pane_focus(key, cx).tab_stop(true)`. Because the
+  `header_button(id, cx)` builds on it. `details_scroll` asks it for each section's handle, and the in-flow heading
+  toggle tracks that handle as a tab stop. Because the
   check that keeps focus across a layout switch (`keeps_control_focus`, `details_split.rs`) reads that map, a
   focused heading keeps focus when the window crosses the switch width, in both directions (spike S4). `ScrollState`
   holds no handles.
@@ -367,8 +370,14 @@ below uses that code as it is. Spike S4 measured every claim here on PR 8's head
   so the whole heading row shows: up to the edge, or down until its bottom is at the area's bottom. Moving it to the
   edge also removes the pinned copy, because that heading is now the one at the edge. So the heading is never under the
   copy. `is_focused` already reflects a Tab in the first frame drawn after it (spike S4: a probe in prepaint saw the new
-  heading on every one of 14 presses in each layout), so no `on_focus` listener is needed. A focused section that goes
-  away, as Error can, hands the focus to the pane, since keys sent to what is not drawn reach no handler.
+  heading on every one of 14 presses in each layout), so no `on_focus` listener is needed.
+- **Focus on what is no longer drawn.** A heading or a header button can go with its record while it has the focus:
+  the Error section on another request, all of them when the selection clears beside the list. The palette can also
+  hand the focus back to one that went while it was open. Keys sent to what is not drawn reach no handler. So when
+  `DetailsSplit::render` sees one of `pane_handles` focused, it defers a check until the frame is drawn: if the pane's
+  container does not contain that handle and it still has the focus, the list takes it, so the arrow keys, j and k work
+  at once. The check reads the drawn frame because Performance builds its pane in a cached view, after `render`. It is
+  in `DetailsSplit`, so Logs and Performance get it too.
 - **Labels and state (R21).** The toggle has `aria_label(title)` and `aria_expanded(!collapsed)` (source:
   `div.rs:1447`). The pinned toggle gets the same two, read by `ElementSnapshot::label()` and `expanded()` (source:
   `gpui-base test_support.rs:88`, `122`).
@@ -390,7 +399,7 @@ below uses that code as it is. Spike S4 measured every claim here on PR 8's head
 
   The click handler still runs, so the section still toggles, and the heading stays a tab stop for Tab, Enter and Space.
   Header buttons are `gpui-component` `Button`s whose own listeners run first, so they still take focus on click, as on
-  PR 8. `DetailsSplit` does not change, so Performance's pane does not change. Spike at stage 3 on PR 8's head, Network
+  PR 8. Neither listener is in `DetailsSplit`, so Performance's pane takes clicks as before. Spike at stage 3 on PR 8's head, Network
   with focusable headings, at 1280 and 960: without the listeners, a click on `net-details-url` or on
   `net-sec-overview` left the list unfocused and Down did nothing. With them, the list kept focus and Down moved the
   selection (3 to 4, then 4 to 5), the Overview section still toggled on its click, and Tab from the list still reached
@@ -405,7 +414,7 @@ below uses that code as it is. Spike S4 measured every claim here on PR 8's head
 
 - `details_scroll::LINES: Cell<usize>`, `#[cfg(test)]` thread-local, bumped by `Lines::prepaint` once per row built. It
   serves R23 and R24 for both panes, like `RENDER_JOBS` (source: `network/details.rs:33-38`).
-- `ScrollState::reveal(key)` is the one way a test reaches a section that is not on screen.
+- A test reaches a section that is not on screen with the `wheel` test helper.
 - `test_support::wheel(cx, over: &str, dy: Pixels)` sends a `ScrollEvent` at the centre of element `over`. It wraps the
   `ScrollEvent` pattern that `details_split.rs` tests already import.
 - Ids: `{pinned}`, `{pinned}-toggle` and `{pinned}-action` (new). Section, heading, line and copy ids keep today's names.
@@ -436,8 +445,8 @@ One per requirement, run in both layouts where it says so. Each uses element bou
 
 | Test (PR 8 head) | Change | Why |
 | --- | --- | --- |
-| Network `details_show_*` reading `net-body-line-*` (`network/view.rs:1556-1562`), `a_truncated_json_body_*`, `invalid_json_and_binary_bodies_*` (`1620-1680`), the image fallback test (`1885-1900`) | call `reveal("response-body")` before reading lines | Rows are built only on screen. Today's inner `uniform_list` built its first rows even when the body was below the pane's fold |
-| Logs `details_show_full_text_and_metadata` (`logs/view.rs:2290-2330`), `a_ten_thousand_line_record_stays_virtualised_in_details` (`2332-2342`), the session tests reading `details-line-0` (`2598`, `2636`) | `reveal("message")` first where the message is below the fold at the test's size; the virtualised test's bound becomes R23's | the message now sits after Overview and Related in one scroll area |
+| Network `details_show_*` reading `net-body-line-*` (`network/view.rs:1556-1562`), `a_truncated_json_body_*`, `invalid_json_and_binary_bodies_*` (`1620-1680`), the image fallback test (`1885-1900`) | scroll to the response body with `wheel` before reading lines | Rows are built only on screen. Today's inner `uniform_list` built its first rows even when the body was below the pane's fold |
+| Logs `details_show_full_text_and_metadata` (`logs/view.rs:2290-2330`), `a_ten_thousand_line_record_stays_virtualised_in_details` (`2332-2342`), the session tests reading `details-line-0` (`2598`, `2636`) | scroll to the message with `wheel` first where it is below the fold at the test's size; the virtualised test's bound becomes R23's | the message now sits after Overview and Related in one scroll area |
 | Logs `details_show_flutter_error_sections` (`2344-2370`) | none expected: heading ids and labels are kept | |
 | Network `rendered_lines_are_cached_per_body` (`1594-1620`) | none | `RENDER_JOBS` and the cache are unchanged |
 | `details_split.rs` tests as issue 13 leaves them that name Close as the pane's last tab stop (on PR 8: `covered_stops_enter_the_overlay_at_the_correct_end`, Shift+Tab) | expect `Case::last_stop()`: the last heading for Network (`net-sec-related`) and Logs (`details-section-message`), Close for Performance | the headings are tab stops after Close (§6) |

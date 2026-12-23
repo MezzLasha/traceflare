@@ -68,7 +68,7 @@ Measured on the base: both tests fail on the second assertion, `left: 200px, rig
 | T1 ([#9](https://github.com/MezzLasha/traceflare/issues/9)) | One scroll area in Network. New `tools/details_scroll.rs` with `ScrollState` (handle and collapsed set), `Lines` (windowed fixed-height rows), `Section`, `HeadingAction` and `details_scroll()`, which puts every section in one scrolling `div`. Network's bodies use `Lines`; `BODY_ROWS`, the two `UniformListScrollHandle`s and `DetailsState::collapsed` go. A new selection or session resets the offset. Section spacing as specs §2. | `tools/details_scroll.rs` (new), `tools/mod.rs`, `tools/network/details.rs`, `tools/network/view.rs` (tests), `test_support.rs` (`wheel`) | issues 4 and 5 merged into the integration branch | large | R1, R2, R3, R4, R6, R14, R17, R18, R23, R24 (wheel and toggle frames), R26, all in Network; specs §1, §2 | Tests in "T1" below. Commands below. |
 | T2 ([#10](https://github.com/MezzLasha/traceflare/issues/10)) | The pinned heading and scroll anchoring in Network. `DetailsScroll` and `Probe` elements, `Frame`, `Anchor` and `Target`; the pinned copy with its toggle and Copy body action, pushed by the next heading, under `block_mouse_except_scroll`; `reveal()`; `last_shown` keeps the previous preview while "Load full body" renders. Adds the R25 budget test. | `tools/details_scroll.rs`, `tools/network/details.rs`, `tools/network/view.rs` (tests) | T1 | large | R7, R8, R9, R10, R11, R12, R13, R15, R16, R24 (handover frame), R25, in Network; specs §3, §4 | Tests in "T2" below. Commands below. |
 | T3 ([#11](https://github.com/MezzLasha/traceflare/issues/11)) | Keyboard headings, and clicks that keep the list's focus. `DetailsSplit::pane_focus` (the header button map becomes `pane_handles`); headings are tab stops with the 2 px ring and `aria_expanded`; the pinned copy draws the ring of its focused section; a focused heading below or under the view is revealed. A mouse-down listener that calls `prevent_default` on `net-details` and on each heading row, so a click there takes no focus. Updates the `details_split.rs` tests that name Close as the pane's last stop. | `tools/details_scroll.rs`, `tools/details_split.rs`, `tools/network/details.rs`, `tools/network/view.rs` (tests) | T2 | medium | R19, R20, R21, R22, R27, in Network, both layouts; specs §6 | Tests in "T3" below. Commands below. |
-| T4 ([#12](https://github.com/MezzLasha/traceflare/issues/12)) | Logs on the shared scroll area. The "Details" row stays fixed; Overview, Related, Summary, Caused by widget, Stack trace and Message become sections; the stack and message use `Lines`; `message_scroll` and `stack_scroll` go; Logs keeps its own collapsed set. The same mouse-down listener on `logs-details` (R27). | `tools/logs/details.rs`, `tools/logs/view.rs` (tests), `tools/details_split.rs` (test data only: `Case::last_stop` for Logs) | T3 | large | R1, R2, R3, R5, R6, R7 to R24, R26, R27, in Logs; specs §5 | Tests in "T4" below. Commands below. |
+| T4 ([#12](https://github.com/MezzLasha/traceflare/issues/12)) | Logs on the shared scroll area. The "Details" row stays fixed; Overview, Related, Summary, Caused by widget, Stack trace and Message become sections; the stack and message use `Lines`; `message_scroll` and `stack_scroll` go; Logs keeps its own collapsed set. The same mouse-down listener on `logs-details` (R27). `details_scroll` gets the pane's `DetailsSplit` and makes the headings' focus handles; `DetailsSplit` already takes the focus off what a pane stops drawing (specs §6). | `tools/logs/details.rs`, `tools/logs/view.rs` (tests), `tools/details_split.rs` (test data only: `Case::last_stop` for Logs) | T3 | large | R1, R2, R3, R5, R6, R7 to R24, R26, R27, in Logs; specs §5 | Tests in "T4" below. Commands below. |
 
 Why four. T1 alone fixes the reported bug (no nested scrolling) and is a complete, visible change. T2 adds the two
 custom elements whose correctness rests on S1, and it reviews best on top of a working single scroll area; its budget
@@ -184,8 +184,7 @@ New, in `tools/network/view.rs` `mod tests`:
   `traceflare_store::budget::check` against 8.3 ms and 16.7 ms, and p99 UI-thread time against 4 ms. If it misses, the
   list refactor in specs §10 comes back as a task.
 
-Existing tests that change: tests T1 changed to scroll with `wheel` may switch to `reveal("response-body")`, which is
-shorter. None else.
+Existing tests that change: none.
 
 ### T3
 
@@ -246,7 +245,7 @@ New, in `tools/logs/view.rs` `mod tests`, the Logs forms of the Network tests, i
 Existing tests that change:
 
 - `details_show_full_text_and_metadata` (`logs/view.rs:2290`) and the session tests reading `details-line-0` (`2598`,
-  `2636`): the message is now after Overview and Related, so each scrolls with `reveal("message")` first where the
+  `2636`): the message is now after Overview and Related, so each scrolls to it with `wheel` first where the
   message is below the fold at its window size.
 - `a_ten_thousand_line_record_stays_virtualised_in_details` (`2325`): its bound becomes R23's,
   `2 * ceil(viewport / row::LOG)`.
@@ -260,7 +259,7 @@ Existing tests that change:
 Folded into T3 (Network) and T4 (Logs); design in specs §6, "Clicks keep the list's focus". Today a mouse down anywhere
 in the pane focuses the pane's container, so the list loses focus and the arrow keys, j and k stop moving the selection
 (measured at stage 3 in Network and Logs, both layouts). The fix is a `prevent_default` mouse-down listener on the pane
-root and on each heading row; `DetailsSplit` is untouched, so Performance is unchanged. A stage 3 spike in Network with
+root and on each heading row; neither is in `DetailsSplit`, so Performance takes clicks as before. A stage 3 spike in Network with
 focusable headings confirmed it: after a click on `net-details-url` or a heading the list kept focus and Down moved the
 selection, the heading click still toggled its section, and Tab and Enter still reached and toggled the heading.
 

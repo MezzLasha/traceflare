@@ -620,6 +620,13 @@ impl NetworkView {
             self.details.last_shown.clear();
             self.details.scroll.reset();
         }
+        // A collapsed section draws nothing, so bytes the store dropped are let go here.
+        self.details.last_shown.retain(|(_, kind), _| {
+            matches!(
+                rec.body(*kind),
+                BodyState::Captured(_) | BodyState::TooLarge { .. }
+            )
+        });
         // Waits for bodies that are no longer pending end with them.
         self.details
             .pending
@@ -939,10 +946,7 @@ impl NetworkView {
                 shown
             }
             // A body that is gone or failed shows that, never an earlier one.
-            _ => {
-                self.details.last_shown.remove(&at);
-                shown
-            }
+            _ => shown,
         }
     }
 

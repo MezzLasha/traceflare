@@ -2904,6 +2904,98 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn losing_the_section_under_the_pinned_heading_keeps_the_view(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let events = |u: &mut HttpUpdate| {
+            u.events = (0..40)
+                .map(|i| (format!("Event {i}"), SessionTime(i * MS)))
+                .collect();
+        };
+        let (_shell, _view, cx, h, mut w, run) = connected_with(cx, |w, run| {
+            put(w, run, 0, |u| {
+                events(u);
+                u.error = Some("SocketException: refused".into());
+            });
+        });
+        cx.simulate_resize(size(px(1280.), px(600.)));
+        cx.run_until_parked();
+        frame(cx);
+        scroll_to(cx, "error", px(10.));
+        let edge = drawn_top(cx, "net-details-scroll");
+        assert!(
+            drawn(cx, "net-pinned").is_some_and(|p| p.top() < edge),
+            "the Error heading pushes the Overview copy"
+        );
+        let overview = drawn_top(cx, "net-section-overview");
+        put(&mut w, run, 0, events);
+        h.snaps.send(w.publish()).unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(drawn(cx, "net-section-error").is_none(), "the error went");
+        assert_eq!(drawn_top(cx, "net-section-overview"), overview);
+    }
+
+    #[gpui_kit::test]
+    fn a_heading_right_under_the_pinned_one_keeps_its_place(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let text = numbered(500);
+        let (_shell, _view, cx, h, mut w, run) = connected_with(cx, |w, run| {
+            let id = put(w, run, 0, |u| {
+                u.response_headers = Vec::new();
+                u.events = (0..40)
+                    .map(|i| (format!("Event {i}"), SessionTime(i * MS)))
+                    .collect();
+            });
+            w.set_body_state(id, BodyKind::Response, body(&text, text.len() as u64));
+        });
+        cx.simulate_resize(size(px(1280.), px(700.)));
+        cx.run_until_parked();
+        frame(cx);
+        scroll_to(cx, "request-body", px(5.));
+        let height = drawn(cx, "net-pinned").expect("pinned").size.height;
+        scroll_to(cx, "request-body", height);
+        let edge = drawn_top(cx, "net-details-scroll");
+        assert_eq!(drawn_top(cx, "net-section-request-body") - edge, height);
+        assert_eq!(drawn_top(cx, "net-pinned"), edge, "not pushed yet");
+        put(&mut w, run, 0, |u| {
+            u.response_headers = (0..80)
+                .map(|i| (format!("x-{i}"), vec!["v".into()]))
+                .collect();
+        });
+        h.snaps.send(w.publish()).unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            present(cx, "net-response-headers-79"),
+            "the headers arrived"
+        );
+        assert_eq!(drawn_top(cx, "net-section-request-body") - edge, height);
+    }
+
+    #[gpui_kit::test]
+    fn an_evicted_body_is_released_while_its_section_is_collapsed(cx: &mut TestAppContext) {
+        let bytes: StdArc<[u8]> = StdArc::from(b"hello".to_vec());
+        let held = StdArc::downgrade(&bytes);
+        let (_shell, _view, cx, h, mut w, run) = connected_with(cx, |w, run| {
+            let id = put(w, run, 0, |_| {});
+            let body = traceflare_store::net::Body { bytes, full_len: 5 };
+            w.set_body_state(id, BodyKind::Response, BodyState::Captured(body));
+        });
+        assert!(present(cx, "net-body-line-0"));
+        click(cx, "net-sec-response-body");
+        assert!(held.upgrade().is_some(), "still captured");
+        w.set_body_state(
+            EntryId { run, seq: 0 },
+            BodyKind::Response,
+            BodyState::Evicted { len: 5 },
+        );
+        h.snaps.send(w.publish()).unwrap();
+        cx.run_until_parked();
+        frame(cx);
+        assert!(held.upgrade().is_none(), "the evicted bytes are freed");
+    }
+
+    #[gpui_kit::test]
     fn content_above_a_toggled_heading_does_not_move(cx: &mut TestAppContext) {
         use gpui_kit::px;
         let cx = open_tall(cx, &numbered(2_000), 1280., 1000.);

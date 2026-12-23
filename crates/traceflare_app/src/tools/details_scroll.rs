@@ -107,8 +107,8 @@ enum Target {
 
 impl Anchor {
     /// The anchor of the top edge `edge` in `boxes`, with `pinned` the height of the pinned
-    /// copy if one showed.
-    fn at(boxes: &[SectionBox], edge: Pixels, pinned: Option<Pixels>) -> Self {
+    /// copy if one showed. `now` are the sections of the frame the anchor is for.
+    fn at(boxes: &[SectionBox], now: &[SectionBox], edge: Pixels, pinned: Option<Pixels>) -> Self {
         let Some(k) = boxes
             .iter()
             .rposition(|b| b.top <= edge)
@@ -129,10 +129,11 @@ impl Anchor {
             }
         }
         // The next heading is in view right under the edge, so it, not the end of the section
-        // above it, is what the user sees there.
+        // above it, is what the user sees there. One that is going away cannot be kept.
         let next = boxes
             .get(k + 1)
-            .filter(|n| pinned.is_some_and(|h| n.top - edge < h));
+            .filter(|n| pinned.is_some_and(|h| n.top - edge <= h))
+            .filter(|n| now.iter().any(|b| b.key == n.key));
         let b = next.unwrap_or(b);
         Anchor::Section {
             key: b.key,
@@ -498,8 +499,10 @@ impl Element for DetailsScroll {
         {
             let mut frame = self.frame.borrow_mut();
             let offset = self.handle.offset();
-            let anchor =
-                |frame: &Frame| Anchor::at(&frame.geometry, -offset.y, frame.pinned.map(|p| p.2));
+            let anchor = |frame: &Frame| {
+                let pinned = frame.pinned.map(|p| p.2);
+                Anchor::at(&frame.geometry, &boxes, -offset.y, pinned)
+            };
             let edge = match frame.pending.take() {
                 Some(Target::Top) => Some(Pixels::ZERO),
                 Some(Target::Keep { key, at }) => boxes

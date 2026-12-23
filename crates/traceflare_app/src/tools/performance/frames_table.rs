@@ -284,6 +284,16 @@ impl TableDelegate for FramesTable {
         };
         cell.text_color(colour).child(text)
     }
+
+    /// Nothing after the last column. The default spacer would make the table scroll sideways
+    /// when the list is exactly as wide as its columns.
+    fn render_last_empty_col(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+    }
 }
 
 /// What the list tells the Performance page.
@@ -429,6 +439,11 @@ impl FramesList {
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.table.read(cx).focus_handle(cx)
+    }
+
+    #[cfg(test)]
+    pub fn filter_focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
     }
 
     fn focus_table(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -646,6 +661,12 @@ impl FramesList {
         }
     }
 
+    /// The first row the table draws.
+    #[cfg(test)]
+    pub fn first_visible_row(&self, cx: &App) -> usize {
+        self.table.read(cx).visible_range().rows().start
+    }
+
     /// Scrolls `row` to the top of the table.
     pub fn scroll_to_row(&self, row: usize, cx: &mut Context<Self>) {
         self.table.update(cx, |t, cx| {
@@ -658,6 +679,12 @@ impl FramesList {
     #[cfg(test)]
     pub fn shares_rows_with_table(&self, cx: &App) -> bool {
         Arc::ptr_eq(&self.rows, &self.table.read(cx).delegate().rows)
+    }
+
+    /// How far the table can scroll sideways.
+    #[cfg(test)]
+    pub fn sideways_scroll_max(&self, cx: &App) -> gpui_kit::Pixels {
+        self.table.read(cx).horizontal_scroll_handle.max_offset().x
     }
 
     #[cfg(test)]
@@ -775,9 +802,12 @@ impl Render for FramesList {
             div().flex_1().into_any_element()
         } else if self.rows.is_empty() {
             let label = "No frames match your filters.";
+            // The table is not drawn, but it still owns the list's focus: without this, focus
+            // sent to it would point at an element that is not on screen.
             div()
                 .id("frames-empty")
                 .test_support()
+                .track_focus(&self.focus_handle(cx))
                 .aria_label(label)
                 .flex_1()
                 .flex()

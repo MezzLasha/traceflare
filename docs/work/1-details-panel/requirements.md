@@ -94,11 +94,11 @@ stored width) but are not themselves the cause. Performance has no separate "ope
 
 "Body" is the tool body below the tool's toolbar and tabs, as wide as the page (window minus 208). "List floor" is the
 narrowest the list may be beside the pane: Network 640 (user decision on A1; the table scrolls sideways to reach the
-columns that do not fit, R14), Performance 541 (its natural width: all columns unclipped), Logs 472 (what it gets at the
+columns that do not fit, R14), Performance 672 (its natural width: all columns unclipped; 541 was a wrong measurement, the nine columns add up to 672), Logs 472 (what it gets at the
 minimum window beside a 280 pane; Logs has no natural width). "Fits" means body ≥ list floor + 280.
 
 1. **Fit rule.** The tool shows list and pane side by side when the body fits, else the narrow layout (R6). Switch points by
-   window width: Network 1128, Performance 1029, Logs none inside the app (always fits, 960 and up). The default
+   window width: Network 1128, Performance 1160, Logs none inside the app (always fits, 960 and up). The default
    1280 window is side by side in all three tools.
    Check: bounds of the pane and list at each switch width minus and plus 1.
 2. **Nothing off screen.** At every window from 960 x 600 up, in either layout, after any sequence of drags and resizes, the right edge
@@ -110,30 +110,31 @@ minimum window beside a 280 pane; Logs has no natural width). "Fits" means body 
    and body minus list floor; dragging right stops at 280. Pointer movement beyond a limit changes nothing, and the divider
    is exactly where it stopped.
    Check: drag far left, far right, left again, in windows 960, 1100, 1280, 1600, 1800, wherever the tool is side by side
-   (Network from 1280, Performance from 1100, Logs at all five).
+   (Network and Performance from 1280, Logs at all five).
 4. **No inflated width.** The width the app remembers is always 280 to 640. After a far drag and a window resize (down and
    back up) the pane is the width the user last set, clamped to what fits, never wider because of earlier drags.
    Check: far-left drag at 1400 (Network and Performance also at 1800), resize to the smallest side-by-side width (Logs 960,
-   Network 1128, Performance 1029), resize back: pane returns to the width at the end of the drag, and at the small width it
+   Network 1128, Performance 1160), resize back: pane returns to the width at the end of the drag, and at the small width it
    is within 280 to 640 with the list at or above its floor.
 5. **Same limits in all three tools**, from one implementation. The list floors and the pane limits are tokens, not copies in each file.
 6. **Narrow layout.** When the body does not fit, opening the pane (same triggers as today, R9) shows it over the list, covering
    the area the split uses, as wide as the body (assumption A3), with a visible Close button. The list underneath keeps its
    scroll offset and selection.
-   Check: window 960 and 1127 in Network, 960 and 1028 in Performance: pane bounds equal the body bounds.
+   Check: window 960 and 1127 in Network, 960 and 1159 in Performance: pane bounds equal the body bounds.
+   The covered list shows nothing through the overlay: Performance's chart tooltip is not drawn over it.
 7. **Crossing the width.** Window resize across the switch width, either way, changes layout only. Selection, open state, scroll
    offset and the remembered width are unchanged. A pane that was open stays open (side by side or overlay).
    Check: open, resize across, read `details_open()` / selection / pane id; resize back, pane width equals the width before.
 8. **Close.** The Close button and Esc close the overlay. Esc order is unchanged: Network and Logs close the pane, then clear the selection, then the range
    (test `escape_closes_details_then_clears_selection_then_range`, `escape_closes_details_first`). In Performance the
    pane exists while a frame is selected, so Close and the first Esc clear the selection and keep the range, as they do side by side.
-   After closing the list is visible at the full body width and has the keyboard focus.
+   After closing the list is visible at the full body width and has the keyboard focus, also when it shows its empty state (a Performance filter that matches nothing). A pane that closes while it holds the focus (Esc on one of its controls) gives it back to the list.
 9. **Triggers are unchanged at every width.** Network and Logs: Enter, double-click, cross-links. Performance: selecting a frame.
    A single click in Network or Logs only selects (measured: pane absent after click and after Down, present after Enter).
 10. **Nothing selected.** The narrow layout shows only the list, at full body width, no overlay and no placeholder. Side by side,
     Network and Logs keep today's placeholder when the pane is open with no selection.
 11. **Keyboard focus.** Opening the overlay does not move focus off the list, so Up, Down, j, k and Esc act as they do side by side
-    and the overlay follows the selection. Tab from the list reaches the overlay's controls. After Close (button or Esc) focus is on the list.
+    and the overlay follows the selection. Tab from the list reaches the controls in the pane's header row, in both layouts: Copy URL, Copy headers and Close (Network), Copy, Copy as JSON and Close (Logs), Close (Performance). Each is a tab stop with a focus ring on keyboard focus only, and Enter and Space activate it. While the overlay is open, Tab from a covered control goes to the first pane control and Shift+Tab goes to the last. Both then cycle within the overlay. Side-by-side Tab follows the normal window order. Resizing across the switch keeps pane focus on a live target so Esc works immediately. Opening and resizing preserve focus in search fields, the palette, and dialogs. After Close (button or Esc) focus is on the list.
 12. **Both themes, reduced motion, and tokens.** No hard-coded values (design-language.md); the overlay follows the existing
     motion token and reduced-motion rule.
 13. **Tests.** GPUI layout tests per tool at 960 x 600, 1280 x 800 and one wide size for R1 to R10 and R14, with the drag and resize sequences above.
@@ -156,7 +157,7 @@ None is BLOCKING. Each has an assumption that changes one constant or one branch
 
 - **A1, list floors. Settled by the user:** Network's floor is 640, so Network uses the overlay below a 1128 window and is
   side by side at 1128 and above, the default 1280 included. The Network table scrolls sideways to reach columns that do
-  not fit (R14). Performance keeps its natural width, 541.
+  not fit (R14). Performance keeps its natural width, 672.
 - **A2, Logs floor.** Assumed 472, so Logs never narrows inside the app but the shared code still supports it. Raise it to narrow Logs.
 - **A3, overlay size.** Assumed full body width. Alternative: 640 at most, right-aligned.
 - **A4, single click.** The user wrote "selecting an item opens the details". Assumed the same trigger as side by side (Enter or double-click in Network and Logs, selection in Performance), because a single-click overlay would cover the list the user is scanning. Reversible: open on select in the narrow layout only.
@@ -184,3 +185,16 @@ let over = e.bounds().right() - window.viewport_size().width;
 `net-split`, `logs-split`, `perf-split` and the panels carry no `.test_support()`, so the pane (`*-details`) and list
 (`net-list`, `logs-list`, `frames-table`) stand in for them; the page is `tool-page-<slug>`. The remembered widths are
 `ResizableState::sizes()`, which a temporary `println!` in each `with_details` exposed.
+
+## Loop 1 flags
+
+Raised by stage 5 on T2 (PR 8) and confirmed against the source. Each says what broke and where.
+
+1. **Tab never reaches the pane's controls (R11).** `action_button` (`network/details.rs`), `button` (`performance/details.rs`) and Logs' header button are plain divs with `on_click`: no tab stop, no focus ring, no Enter or Space. Tab from the list never reached Close in any tool. The app's other buttons are `gpui_kit` `Button`s (`logs/toolbar.rs`, the monitor panel), which draw the library's focus ring (3 px; the 2 px `layout::FOCUS_RING` is used by no code). The covered list, chart and filter were also tab stops under the overlay.
+2. **Chart tooltip over the overlay (R6).** Hover a Performance frame bar and click it without moving the pointer in the overlay layout: `hover` stays set, and the tooltip is a `deferred` draw, so it is painted above the overlay (`performance/view.rs` `render_frames`, `frame_chart.rs`).
+3. **Dead focus after Close (R8).** With a table filter that matches nothing, select a frame in the chart, then Close: `FramesList` draws its empty state without tracking the table's focus handle, so focus lands on an element that is not in the tree and the keys stop (`performance/frames_table.rs`). Esc in the filter field sends focus to the same handle.
+
+## Loop 2 flags
+
+1. **Tab reaches the covered filter (R11).** At 960 px in Performance, Tab from the chart or frames table, or Shift+Tab from the table, can focus the filter under the overlay.
+2. **Resize strands focus and leaves a trap active (R11).** Focus Close, then widen from overlay to side by side. In all three tools Esc stops working, and later Tab stays in the side-by-side pane.

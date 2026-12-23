@@ -255,6 +255,14 @@ pub mod layout {
     pub const DETAILS_WIDTH: Pixels = px(380.);
     pub const DETAILS_MIN: Pixels = px(280.);
     pub const DETAILS_MAX: Pixels = px(640.);
+    /// The narrowest the Network list may be beside the details pane. The table scrolls sideways
+    /// to reach the columns that do not fit.
+    pub const NET_LIST_MIN: Pixels = px(640.);
+    /// The narrowest the Performance frames list may be beside the details pane: its columns'
+    /// natural width.
+    pub const FRAMES_LIST_MIN: Pixels = px(672.);
+    /// The narrowest the Logs list may be beside the details pane.
+    pub const LOGS_LIST_MIN: Pixels = px(472.);
     pub const START_WIDTH: Pixels = px(720.);
     pub const WATERFALL_WIDTH: Pixels = px(160.);
     pub const STATUS_DOT: Pixels = px(8.);
@@ -461,6 +469,18 @@ mod tests {
             assert_eq!(motion::duration(m, false), Duration::from_millis(ms));
             assert_eq!(motion::duration(m, true), Duration::ZERO);
         }
+    }
+
+    #[test]
+    fn the_list_floors_beside_the_details_pane() {
+        assert_eq!(
+            [
+                layout::NET_LIST_MIN,
+                layout::FRAMES_LIST_MIN,
+                layout::LOGS_LIST_MIN
+            ],
+            [px(640.), px(672.), px(472.)]
+        );
     }
 
     #[test]

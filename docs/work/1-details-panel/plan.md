@@ -9,7 +9,7 @@ as a sub-issue, with the full brief.
 | Id | What it does | Files | Depends on | Size | Covers | Check |
 | --- | --- | --- | --- | --- | --- | --- |
 | T1 ([#3](https://github.com/MezzLasha/traceflare/issues/3)) | `.min_w_0()` on `page-area`, so no page grows past the window and the Network table scrolls sideways. Measures the Memory tabs with heap data at 960 before and after. | `shell/mod.rs`, `tools/network/view.rs`, `tools/network/table.rs` (test ids on the Waterfall header and cells) | none | medium | C1, R2 (page width), R14; spec §2, §6 | Tests `page_area_never_grows_past_the_window`, `memory_details_stay_on_screen_at_the_minimum_window`, `the_table_scrolls_sideways_to_the_waterfall_column`. Commands below. |
-| T2 ([#4](https://github.com/MezzLasha/traceflare/issues/4)) | New shared `DetailsSplit`: layout chosen at render time from the window width and the measured inset; the pane over the list when list and pane do not fit; the three `with_details` deleted; Close returns focus to the list. Divider behaviour unchanged. | `traceflare_ui/src/tokens.rs`, `tools/details_split.rs` (new), `tools/mod.rs`, `tools/network/{details,view}.rs`, `tools/logs/{details,view}.rs`, `tools/performance/{details,view}.rs`, `test_support.rs` (`bounds_of`) | T1 | large | R1, R2 (overlay), R5, R6, R7 (layout, selection, open state, scroll), R8, R9, R10, R11, R12, R13; spec §1, §3, §5, §7 | Tests listed below. Commands below. |
+| T2 ([#4](https://github.com/MezzLasha/traceflare/issues/4)) | New shared `DetailsSplit`: layout chosen at render time from the window width and the measured inset; the pane over the list when list and pane do not fit; the three `with_details` deleted; Close returns focus to the list. Divider behaviour unchanged. | `traceflare_ui/src/tokens.rs`, `tools/details_split.rs` (new), `tools/mod.rs`, `tools/network/{details,view}.rs`, `tools/logs/{details,view}.rs`, `tools/performance/{details,view,frames_table}.rs`, `test_support.rs` (`bounds_of`) | T1 | large | R1, R2 (overlay), R5, R6, R7 (layout, selection, open state, scroll), R8, R9, R10, R11, R12, R13; spec §1, §3, §5, §7 | Tests listed below. Commands below. |
 | T3 ([#5](https://github.com/MezzLasha/traceflare/issues/5)) | Divider limits inside `DetailsSplit`: list floor, pane maximum from the body, `.fixed()` pane, clamp at drag end. | `tools/details_split.rs`, `test_support.rs` (`drag_divider`) | T2 | small | C2, C3, R2 (after drags), R3, R4, R7 (remembered width), R13; spec §4, §7 | Tests listed below. Commands below. |
 
 Why three and not fewer: T1 is a complete, separately visible fix (every overflow with no pane open, and R14). T3's clamp
@@ -81,10 +81,10 @@ In `tools/details_split.rs` `mod tests`, each over the three tools from one tabl
 Close id, list focus handle), plus the pinning assertions in `tokens.rs`:
 
 - `layout_switches_where_the_list_floor_and_the_narrowest_pane_fit` (unit, R1): `layout_for` at floor + `DETAILS_MIN`
-  minus 1, exact and plus 1 for each floor token; window switch widths 1128, 1029 and 960.
-- `each_tool_switches_layout_at_its_window_width` (R1): Network 1127 and 1128, Performance 1028 and 1029, Logs 960.
+  minus 1, exact and plus 1 for each floor token; window switch widths 1128, 1160 and 960.
+- `each_tool_switches_layout_at_its_window_width` (R1): Network 1127 and 1128, Performance 1159 and 1160, Logs 960.
   1280 x 800 is side by side in all three.
-- `the_overlay_covers_the_body_and_stays_on_screen` (R2, R6): Network 960 and 1127, Performance 960 and 1028; overlay
+- `the_overlay_covers_the_body_and_stays_on_screen` (R2, R6): Network 960 and 1127, Performance 960 and 1159; overlay
   bounds equal `<tool>-body` bounds; pane and Close right edges at or left of the viewport.
 - `crossing_the_switch_width_changes_only_the_layout` (R7): selection, `details_open()`, pane id and list scroll offset
   unchanged across a resize both ways.
@@ -101,6 +101,16 @@ Close id, list focus handle), plus the pinning assertions in `tokens.rs`:
 - `keys_in_the_overlay_move_the_selection_and_the_pane_follows` (R11): Down and j in Network and Logs at 960.
 - `a_single_click_does_not_open_the_overlay` (R9) and `the_overlay_shows_nothing_without_a_selection` (R10): Network
   and Logs at 960.
+- Loop 1 flags, in `tools/details_split.rs` and driven by real input: `tab_from_the_list_reaches_the_pane_controls`,
+  `enter_and_space_activate_the_pane_controls`, `tab_never_lands_on_what_the_overlay_covers` and
+  `escape_with_the_focus_in_the_pane_returns_it_to_the_list` (R11, R8); `the_chart_tooltip_does_not_show_over_the_overlay`
+  (hover and click a bar, R6); `closing_while_no_frame_matches_the_filter_keeps_a_working_focus` and
+  `escape_while_no_frame_matches_the_filter_keeps_a_working_focus` (a typed filter, R8). In
+  `crossing_the_switch_width_changes_only_the_layout` Performance's scroll is the table's real first row, and the Esc
+  tests assert where the focus is afterwards.
+- Loop 2 flags (R11): press Tab and Shift+Tab from every covered stop in each tool. Focus Close and resize in
+  each direction, then press Esc immediately. After an overlay becomes a side-by-side pane, verify that Tab can leave it.
+  Resize with the palette open and verify that dismissing it returns focus to the same pane button.
 - `the_overlay_fades_in_unless_motion_is_reduced` (R12): the **reduced-motion check** the spec left to the plan. The
   gpui-kit test module does not inspect pixels, so a test-only thread-local records the animator's last progress value
   (precedent: `CELLS` in `network/table.rs`). With `cx.set_reduce_motion(true)` the first frame records 1.0. Without
@@ -119,14 +129,14 @@ By hand on macOS: with System Settings > Accessibility > Display > Reduce motion
 In `tools/details_split.rs` `mod tests`, each over the three tools:
 
 - `the_divider_stops_at_its_limits` (R3): drag far left, far right, far left again in windows 960, 1100, 1280, 1600 and
-  1800 wherever the tool is side by side (Network from 1280, Performance from 1100, Logs at all five). Pane 280 to 640,
+  1800 wherever the tool is side by side (Network and Performance from 1280, Logs at all five). Pane 280 to 640,
   list at or above its floor token, the pane's left edge where the drag stopped.
 - `the_remembered_width_is_never_inflated` (R4): far-left drag at 1400 (Network and Performance also at 1800), resize
-  to Logs 960, Network 1128, Performance 1029, resize back. The pane returns to the width at the end of the drag.
+  to Logs 960, Network 1128, Performance 1160, resize back. The pane returns to the width at the end of the drag.
 - `the_pane_keeps_its_width_across_the_switch` (R7): set a width, resize into the overlay and back, same width.
 - `nothing_is_off_screen_after_drags_and_resizes` (R2): after the sequences above, pane, list and Close right edges at
   or left of the viewport.
-- `the_frames_table_shows_every_column_at_its_floor` (spec §7): Performance at window 1029, list at
+- `the_frames_table_shows_every_column_at_its_floor` (spec §7): Performance at window 1160, list at
   `FRAMES_LIST_MIN`, sideways scroll maximum 0.
 
 ```

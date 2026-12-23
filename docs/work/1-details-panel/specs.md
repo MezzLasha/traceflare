@@ -92,7 +92,7 @@ mirror field, so the three `width` / `details_width` fields and the three `split
 | --- | --- | --- | --- | --- |
 | Network | `net-*` | `layout::NET_LIST_MIN` (640) | the `net-list` div with the `DataTable` (unchanged, keeps its Esc capture) | `render_details(cx)` while `details.open && !filtered.is_empty()`. When `split.layout(window) == Overlay` and nothing is selected, pass `None` (R10). |
 | Logs | `logs-*` | `layout::LOGS_LIST_MIN` (472) | `list_area(body, cx)` (unchanged) | `render_details(cx)` while `details_open`, with the same `None` rule for no selection (R10) |
-| Performance | `perf-*` | `layout::FRAMES_LIST_MIN` (541) | `main` (frame chart, table and tooltip), wrapped as today in `size_full().flex().flex_col()` | `self.pane.clone().cached(size_full)` while `details.is_open()`. That is "a frame is selected", so there is never a placeholder. |
+| Performance | `perf-*` | `layout::FRAMES_LIST_MIN` (672) | `main` (frame chart, table and tooltip), wrapped as today in `size_full().flex().flex_col()` | `self.pane.clone().cached(size_full)` while `details.is_open()`. That is "a frame is selected", so there is never a placeholder. |
 
 Each tool's `with_details` is deleted, and the call site becomes `self.split.render(list, pane, window, cx)`. Network's
 `render` already has `window`. Logs' and Performance's `with_details` callers are in `render`, which has it too.
@@ -265,7 +265,14 @@ div()
   animation, and side by side has none either. This is the app's first use of `with_animation`.
 - **Focus (R11).** Opening moves no focus. Enter in the list or a frame selection opens the overlay, and focus stays on
   the list, which is still in the tree. So Up, Down, j, k and Esc reach the same handlers as side by side, and the pane
-  re-renders for the new selection. Tab order follows the tree, and the overlay comes after the list.
+  re-renders for the new selection.
+  The header-row controls are `gpui_kit` `Button`s, as in `logs/toolbar.rs`: a tab stop, the library's focus ring on
+  keyboard focus only, Enter and Space. From the covered body, Tab enters at the first control and Shift+Tab at the last.
+  From anywhere else, Tab and Shift+Tab step past everything the overlay covers, so no covered element is a tab stop
+  while it is open.
+  Inside the overlay, gpui-base cycles focus within the pane. The trap handle belongs to the open overlay and expires
+  when the pane closes or switches to side by side. Header buttons keep their focus handles across both layouts, so
+  the same button keeps focus after a resize and the palette can return focus to it.
 - **Esc (R8).** Unchanged. Network's `capture_action` on `net-list` closes the details first (`network/view.rs:763-768`).
   Logs closes through the shell's `ClearSelection` handler (`shell/mod.rs:625`, `close_logs_details`). Performance's first
   Esc clears the frame selection, which closes the pane.
@@ -273,6 +280,11 @@ div()
   Network calls `focus_table(window, cx)`, Logs focuses its list's focus handle, and Performance focuses the frames table.
   This applies at every width, because a clicked button can hold the focus, and when it disappears focus would be on
   nothing. Whether the click moves focus today is not verified. The test asserts the end state, so it covers both cases.
+  A control now takes the focus by Tab, so `DetailsSplit::render` also takes the list's focus handle: when the pane goes
+  while it holds the focus (Esc on a control), the list takes the focus.
+- **Tooltip (R6).** Performance's chart tooltip is a `deferred` draw above everything, so it is not built while the
+  overlay covers the list. A click that opens the overlay leaves `hover` set, because no mouse move reaches the chart.
+- **Empty list (R8).** `FramesList`'s empty state tracks the table's focus handle, so focus sent to the list is on screen.
 - **Triggers (R9).** Unchanged. `DetailsSplit` only lays out what the tool passes.
 - **Nothing selected (R10).** In `Overlay`, Network and Logs pass `None` when no row is selected, and the list shows at
   full width. Side by side keeps today's placeholder.
@@ -295,7 +307,7 @@ No new code is needed. The pinned `DataTable` already scrolls sideways once the 
   0 at 1800 beside 552. A wheel of -300 or -1000 px stopped at the maximum. The offset was kept across window resizes and
   clamped to the new maximum: -363.5 at 1280, then -243.5 at 1400.
 
-Performance's frames table is the same component. Its floor of 541 equals its natural width, so it does not need to
+Performance's frames table is the same component. Its floor of 672 equals its natural width (the first spike's 541 was a wrong measurement), so it does not need to
 scroll side by side. In the overlay layout the list is never narrower than 752.
 
 ## 7. New tokens and test seams (R5, R13)
@@ -305,7 +317,7 @@ scroll side by side. In the overlay layout the list is never narrower than 752.
 | Token | Value | Meaning |
 | --- | --- | --- |
 | `NET_LIST_MIN` | 640 | Network list floor (A1, user decision) |
-| `FRAMES_LIST_MIN` | 541 | Performance list floor: the frames table's natural width |
+| `FRAMES_LIST_MIN` | 672 | Performance list floor: the frames table's natural width |
 | `LOGS_LIST_MIN` | 472 | Logs list floor |
 
 `DETAILS_MIN`, `DETAILS_MAX`, `DETAILS_WIDTH`, `SIDEBAR_WIDTH` and `motion::OVERLAY` / `EASE_OUT` are reused. There
@@ -319,7 +331,7 @@ component. Its bounds equal `<body>` side by side, so the tests read the body.
 **Seams.**
 
 - `layout_for(body, floor)` is pure. A unit test checks `floor + DETAILS_MIN` minus 1, exact, and plus 1 for each tool
-  token, and that the window switch widths are 1128, 1029 and 960 (R1).
+  token, and that the window switch widths are 1128, 1160 and 960 (R1).
 - A test binds `FRAMES_LIST_MIN` to the columns. With the Performance list at exactly its floor, the frames table's
   sideways maximum is 0, so all columns show.
 - Shared test helpers in `test_support.rs`: `drag_divider(cx, pane_id, to_x)`, which grabs the pane's left edge as the

@@ -1,6 +1,6 @@
 # Details scrolling: design
 
-Stage 2 of issue 7 (upstream issue 11). It meets [requirements.md](requirements.md) (R1 to R26). It starts from the state
+Stage 2 of issue 7 (upstream issue 11). It meets [requirements.md](requirements.md) (R1 to R27). It starts from the state
 of `issue-4-details-overlay` (PR 8): the shared `DetailsSplit` and the overlay in `tools/details_split.rs`. The code does
 not exist yet; names below are proposals for the plan stage. Paths are under `crates/traceflare_app/src/` unless they say
 otherwise. "Pinned source" means the crates in `Cargo.lock`: `gpui-pre` 0.3.12, `gpui-base`, `gpui-component` and
@@ -322,7 +322,7 @@ now with `p(S12)` and a bottom border like Network's. Everything else moves into
 - `render_detail_lines` and `render_stack_rows` keep their bodies and become the `build` closures of the two `Lines`.
 - Consequence (Q4): the metadata now scrolls away, and the message no longer fills the pane's bottom.
 
-## 6. Focus, keys and accessibility (R19 to R22)
+## 6. Focus, keys and accessibility (R19 to R22, R27)
 
 PR 8 changed the pane's focus code after stage 2: header buttons keep their focus handles in `DetailsSplit`
 (`header_buttons`, source: PR 8 `details_split.rs:80`, `96-100`), the overlay binds Tab and Shift+Tab in the covered
@@ -341,10 +341,12 @@ below uses that code as it is. Spike S4 measured every claim here on PR 8's head
   Network at 1280: `net-copy-url`, `net-copy-headers`, `net-details-close`, `net-sec-overview` ... `net-sec-related`,
   then focus leaves the pane). Logs is the same with Copy, Copy as JSON, Close, then its headings.
 - **Tab order in the overlay (R19).** The headings are inside the overlay's `tab_group`, so the trap cycles through the
-  header buttons and then the headings and back to the first button (spike S4, Network at 960). From the covered list,
-  Tab still enters at the first header button. Shift+Tab enters at the **last heading**, not at Close as on PR 8,
-  because the last heading is now the last tab stop before `overlay_end` (spike S4: Shift+Tab from the list lands on
-  `net-sec-related`). PR 8's test of that entry point changes (§7).
+  header buttons and then the headings and back to the first button (spike S4, Network at 960). Issue 13 lands first:
+  it takes everything the overlay covers out of the Tab order and may remove `overlay_tab_bindings` and `overlay_end`.
+  This design does not use them. What it needs from the overlay is only that the headings are tab stops inside the
+  pane, after the header buttons, so the pane's **last** tab stop is now its last heading, not Close. On PR 8, Shift+Tab
+  from the covered list landed on `net-sec-related` (spike S4); after issue 13 the same holds for any test that walks
+  backwards into the pane. Any test issue 13 leaves that names Close as the pane's last stop changes (§7).
 - **Focus ring (R19).** The row always has a `layout::FOCUS_RING` border in transparent, and
   `.focus_visible(|s| s.border_color(accent))`. A mouse click shows no ring (source: `div.rs:1338-1348`; design
   language "Icons and focus"). The border is always there, so focus does not change the layout.
@@ -366,9 +368,24 @@ below uses that code as it is. Spike S4 measured every claim here on PR 8's head
   `625-636`). The heading is inside the pane's focus container, so `DetailsSplit::render` sees the pane close with focus
   inside it and focuses the list (source: `details_split.rs:119-145`). Spike S4: Esc with `net-sec-request-headers`
   focused closed the pane and focused the list, beside the list and in the overlay. Opening still moves no focus.
-- **Clicks on a heading.** A heading with a tracked focus handle takes focus on mouse down (source: `div.rs:2825-2840`),
-  without the ring. So a click on a heading moves focus off the list, as a click on Copy URL does on PR 8. The optional
-  task in [plan.md](plan.md) changes this.
+- **Clicks keep the list's focus (R27).** GPUI focuses an element with a tracked focus handle on mouse down, unless a
+  deeper listener on the same event has called `window.prevent_default()`; mouse listeners run in the bubble phase from
+  the deepest element out (source: `div.rs:2825-2840`; `window.rs:6236-6240` iterates listeners in reverse paint
+  order). Today the pane's container tracks the pane's focus handle (`details_split.rs:187`, and the overlay container),
+  so any click in the pane focuses it, and each heading will track its own handle. Two listeners, each
+  `.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())`:
+  - on the pane root (`net-details`, `logs-details`), which covers the fixed header's text, the section content, the
+    lines and the pinned copy (none of which has a focus handle of its own);
+  - on each in-flow heading row in `details_scroll.rs`, because the heading's own focus listener is deeper than the
+    pane root's and would run first.
+
+  The click handler still runs, so the section still toggles, and the heading stays a tab stop for Tab, Enter and Space.
+  Header buttons are `gpui-component` `Button`s whose own listeners run first, so they still take focus on click, as on
+  PR 8. `DetailsSplit` does not change, so Performance's pane does not change. Spike at stage 3 on PR 8's head, Network
+  with focusable headings, at 1280 and 960: without the listeners, a click on `net-details-url` or on
+  `net-sec-overview` left the list unfocused and Down did nothing. With them, the list kept focus and Down moved the
+  selection (3 to 4, then 4 to 5), the Overview section still toggled on its click, and Tab from the list still reached
+  `net-sec-overview` and Enter toggled it.
 - **Overlay wheel and clicks.** The pane sits in PR 8's `.occlude()` layer (source: `details_split.rs:223`). Its
   scrolling `div` and headings are children of that layer, so their hitboxes sit above the occluding one: the failing
   test in plan.md scrolls the pane in the overlay at 960 (spike).
@@ -414,8 +431,8 @@ One per requirement, run in both layouts where it says so. Each uses element bou
 | Logs `details_show_full_text_and_metadata` (`logs/view.rs:2290-2330`), `a_ten_thousand_line_record_stays_virtualised_in_details` (`2332-2342`), the session tests reading `details-line-0` (`2598`, `2636`) | `reveal("message")` first where the message is below the fold at the test's size; the virtualised test's bound becomes R23's | the message now sits after Overview and Related in one scroll area |
 | Logs `details_show_flutter_error_sections` (`2344-2370`) | none expected: heading ids and labels are kept | |
 | Network `rendered_lines_are_cached_per_body` (`1594-1620`) | none | `RENDER_JOBS` and the cache are unchanged |
-| `details_split.rs` `covered_stops_enter_the_overlay_at_the_correct_end` (`904-927`) | Shift+Tab's expected stop becomes the pane's last tab stop: the last heading for Network (`net-sec-related`) and Logs (`details-section-message`), Close for Performance. Add `Case::last_stop()` | the headings are tab stops after Close (§6) |
-| `details_split.rs` `tab_leaves_the_side_by_side_pane_after_an_overlay` (`958-969`) | tab to the last stop, not to Close, then check that one more Tab leaves the pane (`pane` no longer contains focus), not only the header buttons | after Close, Tab now lands on a heading, so the old check passes without testing the trap |
+| `details_split.rs` tests as issue 13 leaves them that name Close as the pane's last tab stop (on PR 8: `covered_stops_enter_the_overlay_at_the_correct_end`, Shift+Tab) | expect `Case::last_stop()`: the last heading for Network (`net-sec-related`) and Logs (`details-section-message`), Close for Performance | the headings are tab stops after Close (§6) |
+| `details_split.rs` `tab_leaves_the_side_by_side_pane_after_an_overlay` (PR 8 `958-969`), if issue 13 keeps it | tab to `last_stop()`, then check that one more Tab leaves the pane's container | after Close, Tab now lands on a heading, so the old "no header control focused" check passes without testing that focus leaves |
 | `details_split.rs` other per-tool tests (`tab_to(.., 12, ..)`, Esc, resize with Close focused) | none | header buttons still come first in tab order; 12 presses still reach Close |
 
 ### Tokens

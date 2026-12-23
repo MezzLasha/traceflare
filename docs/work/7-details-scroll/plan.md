@@ -1,12 +1,14 @@
 # Details scrolling: plan
 
 Stage 3 of issue 7 (upstream issue 11). It turns [specs.md](specs.md) into four tasks that meet
-[requirements.md](requirements.md) (R1 to R26). Paths are under `crates/traceflare_app/src/` unless they say otherwise.
+[requirements.md](requirements.md) (R1 to R27). Paths are under `crates/traceflare_app/src/` unless they say otherwise.
 Each task has its own issue, attached to issue 7 as a sub-issue, with the full brief.
 
 The design rests on spikes S1 and S2. Both passed on PR 8's head (`95ed8f0`), as did S3 to S6 (specs §9). No fallback
 applies, and the design is unchanged except for focus (specs §6): heading focus handles come from `DetailsSplit`, Esc
-needs no new code, and Shift+Tab into the overlay now lands on the last heading.
+needs no new code, and the pane's last tab stop is now its last heading. After stage 3 the user added R27 (a click in
+the details keeps the list's focus); it is folded into T3 for Network and T4 for Logs. Issue 13 lands before T1 and
+may remove `overlay_tab_bindings`; no task builds on them.
 
 ## The failing test
 
@@ -65,13 +67,14 @@ Measured on the base: both tests fail on the second assertion, `left: 200px, rig
 | --- | --- | --- | --- | --- | --- | --- |
 | T1 ([#9](https://github.com/MezzLasha/traceflare/issues/9)) | One scroll area in Network. New `tools/details_scroll.rs` with `ScrollState` (handle and collapsed set), `Lines` (windowed fixed-height rows), `Section`, `HeadingAction` and `details_scroll()`, which puts every section in one scrolling `div`. Network's bodies use `Lines`; `BODY_ROWS`, the two `UniformListScrollHandle`s and `DetailsState::collapsed` go. A new selection or session resets the offset. Section spacing as specs §2. | `tools/details_scroll.rs` (new), `tools/mod.rs`, `tools/network/details.rs`, `tools/network/view.rs` (tests), `test_support.rs` (`wheel`) | issues 4 and 5 merged into the integration branch | large | R1, R2, R3, R4, R6, R14, R17, R18, R23, R24 (wheel and toggle frames), R26, all in Network; specs §1, §2 | Tests in "T1" below. Commands below. |
 | T2 ([#10](https://github.com/MezzLasha/traceflare/issues/10)) | The pinned heading and scroll anchoring in Network. `DetailsScroll` and `Probe` elements, `Frame`, `Anchor` and `Target`; the pinned copy with its toggle and Copy body action, pushed by the next heading, under `block_mouse_except_scroll`; `reveal()`; `last_shown` keeps the previous preview while "Load full body" renders. Adds the R25 budget test. | `tools/details_scroll.rs`, `tools/network/details.rs`, `tools/network/view.rs` (tests) | T1 | large | R7, R8, R9, R10, R11, R12, R13, R15, R16, R24 (handover frame), R25, in Network; specs §3, §4 | Tests in "T2" below. Commands below. |
-| T3 ([#11](https://github.com/MezzLasha/traceflare/issues/11)) | Keyboard headings. `DetailsSplit::pane_focus` (the header button map becomes `pane_handles`); headings are tab stops with the 2 px ring and `aria_expanded`; the pinned copy draws the ring of its focused section; a focused heading below or under the view is revealed. Updates two `details_split.rs` tests. | `tools/details_scroll.rs`, `tools/details_split.rs`, `tools/network/details.rs`, `tools/network/view.rs` (tests) | T2 | medium | R19, R20, R21, R22, in Network, both layouts; specs §6 | Tests in "T3" below. Commands below. |
-| T4 ([#12](https://github.com/MezzLasha/traceflare/issues/12)) | Logs on the shared scroll area. The "Details" row stays fixed; Overview, Related, Summary, Caused by widget, Stack trace and Message become sections; the stack and message use `Lines`; `message_scroll` and `stack_scroll` go; Logs keeps its own collapsed set. | `tools/logs/details.rs`, `tools/logs/view.rs` (tests), `tools/details_split.rs` (test data only: `Case::last_stop` for Logs) | T3 | large | R1, R2, R3, R5, R6, R7 to R24, R26, in Logs; specs §5 | Tests in "T4" below. Commands below. |
+| T3 ([#11](https://github.com/MezzLasha/traceflare/issues/11)) | Keyboard headings, and clicks that keep the list's focus. `DetailsSplit::pane_focus` (the header button map becomes `pane_handles`); headings are tab stops with the 2 px ring and `aria_expanded`; the pinned copy draws the ring of its focused section; a focused heading below or under the view is revealed. A mouse-down listener that calls `prevent_default` on `net-details` and on each heading row, so a click there takes no focus. Updates the `details_split.rs` tests that name Close as the pane's last stop. | `tools/details_scroll.rs`, `tools/details_split.rs`, `tools/network/details.rs`, `tools/network/view.rs` (tests) | T2 | medium | R19, R20, R21, R22, R27, in Network, both layouts; specs §6 | Tests in "T3" below. Commands below. |
+| T4 ([#12](https://github.com/MezzLasha/traceflare/issues/12)) | Logs on the shared scroll area. The "Details" row stays fixed; Overview, Related, Summary, Caused by widget, Stack trace and Message become sections; the stack and message use `Lines`; `message_scroll` and `stack_scroll` go; Logs keeps its own collapsed set. The same mouse-down listener on `logs-details` (R27). | `tools/logs/details.rs`, `tools/logs/view.rs` (tests), `tools/details_split.rs` (test data only: `Case::last_stop` for Logs) | T3 | large | R1, R2, R3, R5, R6, R7 to R24, R26, R27, in Logs; specs §5 | Tests in "T4" below. Commands below. |
 
 Why four. T1 alone fixes the reported bug (no nested scrolling) and is a complete, visible change. T2 adds the two
 custom elements whose correctness rests on S1, and it reviews best on top of a working single scroll area; its budget
 test belongs with the per-frame work it measures. T3 is a separate concern, keyboard focus, and the only task that
-touches `DetailsSplit`. T4 repeats T1 to T3 for a pane with different content, after the shared code has settled in
+touches `DetailsSplit`. R27 goes into T3 because its heading half needs the focusable headings T3 adds, and its pane
+half is two lines in a file T3 already edits; a task of its own would edit the same files in the same wave. T4 repeats T1 to T3 for a pane with different content, after the shared code has settled in
 Network.
 
 Why not fewer. T1 and T2 together are about two custom elements, the anchor logic and twenty-odd tests in one pull
@@ -84,22 +87,22 @@ it lands with Network's use of it. `test_support` is `#[cfg(test)]`, so `wheel` 
 
 | Wave | Tasks | Why this order |
 | --- | --- | --- |
-| 0 | merge issues 4 and 5 | Every task edits files that PR 8 and issue 5 change (`details_split.rs`, both `details.rs`, `test_support.rs`). |
+| 0 | merge issues 4, 5 and 13 | Every task edits files that PR 8, issue 5 and issue 13 change (`details_split.rs`, both `details.rs`, `test_support.rs`). |
 | 1 | T1 | Creates `details_scroll.rs`. |
 | 2 | T2 | Edits `details_scroll.rs` and `network/details.rs`, which T1 creates or edits. |
 | 3 | T3 | Edits the same files as T2, and `details_split.rs`. |
 | 4 | T4 | Uses all of `details_scroll.rs`, and edits the `details_split.rs` test data that T3 adds. |
 
 Each wave has one task, so no two tasks in a wave share a file. The work is one chain through `details_scroll.rs`; any
-parallel task would edit it too. The optional task below edits only `details_split.rs` and can run in wave 1 beside T1.
+parallel task would edit it too.
 
 State of the branch after each wave, all compiling with no warnings:
 
 - After T1: Network has one scroll area and the bug is fixed. No pinned heading; toggling a section deep in a body
   keeps the offset, so content may jump (R12 not yet met). Logs is unchanged. No worse than the base anywhere.
 - After T2: Network meets R1 to R18 and R23 to R26. Headings take clicks only, as on the base.
-- After T3: Network meets every requirement in both layouts.
-- After T4: Logs meets every requirement too. R1 to R26 hold.
+- After T3: Network meets every requirement in both layouts. A click in the Logs details still takes focus, as today.
+- After T4: Logs meets every requirement too. R1 to R27 hold.
 
 ## Checks per task
 
@@ -199,17 +202,23 @@ New, in `tools/network/view.rs` `mod tests` (both layouts in each):
 - `escape_on_a_heading_closes_the_details_and_focuses_the_list` (R22).
 - `a_focused_heading_keeps_focus_across_the_layout_switch`: focus Request headers, resize 1280 to 960 and back; still
   focused.
+- `a_click_in_the_details_keeps_the_list_focused` (R27, both layouts): focus the list; click `net-details-url`, then
+  `net-sec-overview`, then a body line; after each, Down and then j move the selection by one and the details show the
+  new request; the Overview click still toggled its section. Written first; fails on the base at the first click.
+- `tab_still_reaches_a_heading_after_a_click` (R27, R19): after the clicks above, Tab from the list reaches
+  `net-sec-overview` and Enter toggles it.
 
-Existing tests that change, in `tools/details_split.rs`:
+Existing tests that change, in `tools/details_split.rs`. Issue 13 rewrites the overlay's Tab handling before T1, so
+T3 updates the tests as issue 13 leaves them:
 
-- `covered_stops_enter_the_overlay_at_the_correct_end` (`904`): Shift+Tab now expects `case.last_stop()`, a new
-  `Case` method: `net-sec-related` for Network, `logs-details-close` for Logs (until T4) and `details-close` for
-  Performance. Why: the headings are tab stops after Close.
-- `tab_leaves_the_side_by_side_pane_after_an_overlay` (`958`): tab to `case.last_stop()`, then assert that one more Tab
-  leaves the pane (the pane's container no longer holds focus). Why: after Close, Tab now lands on a heading, so the old
-  "no header control is focused" check would pass without testing that focus leaves.
-- `tab_from_the_list_reaches_the_pane_controls`, `enter_and_space_activate_the_pane_controls`, the Esc and resize tests:
-  unchanged; the header buttons still come first.
+- Any test that expects Close as the pane's last tab stop (on PR 8, `covered_stops_enter_the_overlay_at_the_correct_end`
+  with Shift+Tab) expects `case.last_stop()`, a new `Case` method: `net-sec-related` for Network, `logs-details-close`
+  for Logs (until T4) and `details-close` for Performance. Why: the headings are tab stops after Close.
+- `tab_leaves_the_side_by_side_pane_after_an_overlay`, if it still exists: tab to `case.last_stop()`, then assert that
+  one more Tab leaves the pane's container. Why: after Close, Tab now lands on a heading, so the old "no header control
+  is focused" check would pass without testing that focus leaves.
+- Tests that tab to the header buttons, Enter and Space on them, Esc and resize: unchanged; the header buttons still come
+  first. Nothing in T3 uses `overlay_tab_bindings`.
 
 ### T4
 
@@ -231,6 +240,8 @@ New, in `tools/logs/view.rs` `mod tests`, the Logs forms of the Network tests, i
 - `a_one_mebibyte_message_builds_only_visible_lines` (R23, R24): 1 MiB of one-byte lines, the same bounds and frames as
   Network.
 - `scrolling_the_details_rebuilds_no_chrome` (R26) with `LogsToolbar`.
+- `a_click_in_the_details_keeps_the_list_focused` (R27, both layouts): click `details-time`, a heading and a message
+  line; Down and j still move the selection each time; the heading still toggled.
 
 Existing tests that change:
 
@@ -244,34 +255,14 @@ Existing tests that change:
   `details-section-related` instead.
 - `tools/details_split.rs` `Case::last_stop()` for Logs becomes `details-section-message`.
 
-## Optional task: a click in the pane keeps the list's focus
+## R27: a click in the details keeps the list's focus
 
-Not decided; no issue is created for it.
-
-Today a mouse down anywhere in the pane focuses the pane's container, which tracks the pane's focus handle
-(`details_split.rs:187`, and the overlay's container in the other layout). GPUI focuses a tracked element on mouse down
-unless a deeper listener has called `prevent_default` (source: gpui-pre `div.rs:2825-2840`). The list then loses focus,
-and the arrow keys, j and k stop moving the selection. Measured at stage 3 on PR 8's head: after a click on
-`net-details-url` or `details-time`, the list is not focused and Down leaves the selection at row 3, in Network and Logs,
-beside the list and in the overlay. After T3 a click on a heading does the same, since
-each heading has its own handle.
-
-How: in `DetailsSplit::render`, wrap the pane in one more `div` with
-`.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())`. Mouse listeners bubble from the deepest
-element out, so this runs before the container's focus listener and stops it, for all three tools at once. Buttons and
-headings register their own focus listener deeper, so they still take focus on click. To keep the list focused after a
-heading click too, the heading row gets the same listener (in `details_scroll.rs`); its toggle still runs on click, and
-keyboard users still reach it with Tab.
-
-Spike at stage 3 with only the wrapper: after the same click the list keeps focus and Down moves the selection from row
-3 to row 4, in both tools and both layouts.
-
-Cost: small. About ten lines in `details_split.rs` (and two in `details_scroll.rs` if headings are included), plus one
-per-tool test in `details_split.rs`: open the pane, click pane text (`net-details-url`, `details-time`, a Performance
-detail field) and, with headings, a heading; then press down and see the selection move and the pane follow. Both
-layouts. Risk: none known; the overlay already relies on the covered list keeping focus
-(`keys_in_the_overlay_move_the_selection_and_the_pane_follows`). It edits only `details_split.rs` without headings, so
-it can run beside T1 in wave 1; with headings it goes after T3.
+Folded into T3 (Network) and T4 (Logs); design in specs §6, "Clicks keep the list's focus". Today a mouse down anywhere
+in the pane focuses the pane's container, so the list loses focus and the arrow keys, j and k stop moving the selection
+(measured at stage 3 in Network and Logs, both layouts). The fix is a `prevent_default` mouse-down listener on the pane
+root and on each heading row; `DetailsSplit` is untouched, so Performance is unchanged. A stage 3 spike in Network with
+focusable headings confirmed it: after a click on `net-details-url` or a heading the list kept focus and Down moved the
+selection, the heading click still toggled its section, and Tab and Enter still reached and toggled the heading.
 
 ## How it ships
 
@@ -293,6 +284,7 @@ Screenshots and recordings the PRs need (the GPUI test module does not inspect p
 2. T2: a recording of the pinned heading's handover from Response headers to Response body to Timing, and of a collapse
    from the pinned heading deep in a body.
 3. T2: a screenshot of the pinned heading with Copy body, beside the list and in the overlay at 960.
-4. T3: a screenshot of the focus ring on a heading, light and dark theme.
+4. T3: a screenshot of the focus ring on a heading, light and dark theme, and a recording of clicking a heading and
+   then moving the selection with the arrow keys.
 5. T4: screenshots of the Logs pane for a Flutter error with its sections, beside the list and in the overlay, and a
    recording of scrolling through a long stack trace and message.

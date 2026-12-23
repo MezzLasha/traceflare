@@ -145,6 +145,15 @@ row with Copy, Copy as JSON and Close (`logs/details.rs:329-349`). The **scroll 
   `label()` (source: gpui-base `test_support.rs:88`, `122`).
 - **R22.** Esc with focus on a heading closes the details, as it does from the list. Opening the details still moves no
   focus (issue 1 specs §5).
+- **R27.** A mouse click on text or on a section heading inside the Network or Logs details does not take the keyboard
+  focus. If the list had focus before the click, it keeps it, so the arrow keys, j and k still move the selection and
+  the details follow. A click on a heading still toggles its section, and keyboard users still reach and toggle the
+  headings with Tab, Enter and Space (R19). This holds in the fixed header and in the scroll area, beside the list and
+  in the overlay. The header buttons (Copy, Close) keep their current click behaviour. Performance's details are out of
+  scope. Today a click anywhere in the pane moves focus to the pane (measured at stage 3: after a click on
+  `net-details-url` or `details-time`, Down leaves the selection at row 3, in both tools and both layouts). Test: focus
+  the list, click `net-details-url` (Logs: `details-time`), then a heading, pressing Down and j after each; the selection
+  moves each time, and the heading's section toggled.
 
 ### Performance
 
@@ -175,6 +184,9 @@ The user settled these after stage 2 (issue comment "Stage 2 passed"):
 - **R7's test follows R8**: at every offset exactly one heading, the pinned copy or the section's own, is at the top
   edge.
 - **The 2 px larger gap between a heading and its content is accepted** (specs §2).
+- **A click in the details keeps the list's focus (R27)**, in Network and Logs. Performance stays as it is.
+- **Issue 13 lands before this work.** It takes everything the overlay covers out of the Tab order and may remove
+  `overlay_tab_bindings`. Nothing here builds on those bindings.
 
 ## Confirm first with a failing test
 

@@ -282,6 +282,15 @@ pub fn bounds_of(
     })
 }
 
+/// Drags the divider on the left edge of the test-supported pane `pane_id` until the pointer is
+/// at window x `to_x`, as a user would, and lets the app settle.
+pub fn drag_divider(cx: &mut VisualTestContext, pane_id: &'static str, to_x: gpui_kit::Pixels) {
+    let pane = bounds_of(cx, pane_id);
+    let from = gpui_kit::point(pane.left(), pane.center().y);
+    cx.update(|window, cx| window.drag(from, gpui_kit::point(to_x, from.y), cx));
+    cx.run_until_parked();
+}
+
 /// Presses `mac` on macOS and `other` elsewhere, then lets the app settle.
 pub fn press(cx: &mut VisualTestContext, mac: &'static str, other: &'static str) {
     cx.simulate_keystrokes(platform(mac, other));

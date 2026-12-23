@@ -156,6 +156,7 @@ impl PerformanceView {
                     overlay: "frame-details-overlay",
                 },
                 layout::FRAMES_LIST_MIN,
+                window,
                 cx,
             ),
             chart,

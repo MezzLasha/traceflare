@@ -295,6 +295,7 @@ impl LogsView {
                     overlay: "logs-details-overlay",
                 },
                 layout::LOGS_LIST_MIN,
+                window,
                 cx,
             ),
             _search_sub: search_sub,

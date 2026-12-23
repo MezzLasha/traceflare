@@ -94,11 +94,11 @@ stored width) but are not themselves the cause. Performance has no separate "ope
 
 "Body" is the tool body below the tool's toolbar and tabs, as wide as the page (window minus 208). "List floor" is the
 narrowest the list may be beside the pane: Network 640 (user decision on A1; the table scrolls sideways to reach the
-columns that do not fit, R14), Performance 541 (its natural width: all columns unclipped), Logs 472 (what it gets at the
+columns that do not fit, R14), Performance 672 (its natural width: all columns unclipped; 541 was a wrong measurement, the nine columns add up to 672), Logs 472 (what it gets at the
 minimum window beside a 280 pane; Logs has no natural width). "Fits" means body ≥ list floor + 280.
 
 1. **Fit rule.** The tool shows list and pane side by side when the body fits, else the narrow layout (R6). Switch points by
-   window width: Network 1128, Performance 1029, Logs none inside the app (always fits, 960 and up). The default
+   window width: Network 1128, Performance 1160, Logs none inside the app (always fits, 960 and up). The default
    1280 window is side by side in all three tools.
    Check: bounds of the pane and list at each switch width minus and plus 1.
 2. **Nothing off screen.** At every window from 960 x 600 up, in either layout, after any sequence of drags and resizes, the right edge
@@ -114,13 +114,13 @@ minimum window beside a 280 pane; Logs has no natural width). "Fits" means body 
 4. **No inflated width.** The width the app remembers is always 280 to 640. After a far drag and a window resize (down and
    back up) the pane is the width the user last set, clamped to what fits, never wider because of earlier drags.
    Check: far-left drag at 1400 (Network and Performance also at 1800), resize to the smallest side-by-side width (Logs 960,
-   Network 1128, Performance 1029), resize back: pane returns to the width at the end of the drag, and at the small width it
+   Network 1128, Performance 1160), resize back: pane returns to the width at the end of the drag, and at the small width it
    is within 280 to 640 with the list at or above its floor.
 5. **Same limits in all three tools**, from one implementation. The list floors and the pane limits are tokens, not copies in each file.
 6. **Narrow layout.** When the body does not fit, opening the pane (same triggers as today, R9) shows it over the list, covering
    the area the split uses, as wide as the body (assumption A3), with a visible Close button. The list underneath keeps its
    scroll offset and selection.
-   Check: window 960 and 1127 in Network, 960 and 1028 in Performance: pane bounds equal the body bounds.
+   Check: window 960 and 1127 in Network, 960 and 1159 in Performance: pane bounds equal the body bounds.
    The covered list shows nothing through the overlay: Performance's chart tooltip is not drawn over it.
 7. **Crossing the width.** Window resize across the switch width, either way, changes layout only. Selection, open state, scroll
    offset and the remembered width are unchanged. A pane that was open stays open (side by side or overlay).
@@ -157,7 +157,7 @@ None is BLOCKING. Each has an assumption that changes one constant or one branch
 
 - **A1, list floors. Settled by the user:** Network's floor is 640, so Network uses the overlay below a 1128 window and is
   side by side at 1128 and above, the default 1280 included. The Network table scrolls sideways to reach columns that do
-  not fit (R14). Performance keeps its natural width, 541.
+  not fit (R14). Performance keeps its natural width, 672.
 - **A2, Logs floor.** Assumed 472, so Logs never narrows inside the app but the shared code still supports it. Raise it to narrow Logs.
 - **A3, overlay size.** Assumed full body width. Alternative: 640 at most, right-aligned.
 - **A4, single click.** The user wrote "selecting an item opens the details". Assumed the same trigger as side by side (Enter or double-click in Network and Logs, selection in Performance), because a single-click overlay would cover the list the user is scanning. Reversible: open on select in the narrow layout only.

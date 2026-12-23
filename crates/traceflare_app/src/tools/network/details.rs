@@ -11,7 +11,7 @@ use crate::nav::{Location, Page, Selection, Tool};
 use crate::settings::settings;
 use crate::tools::OpenLocation;
 use crate::tools::details_scroll::{
-    HeadingAction, Lines, ScrollIds, ScrollState, Section, action_button, details_scroll,
+    HeadingAction, ScrollIds, ScrollState, Section, action_button, details_scroll,
 };
 use crate::tools::related::{Kind, RelatedState, link};
 use gpui_kit::component::Sizable as _;
@@ -158,6 +158,10 @@ pub(super) struct DetailsState {
     cache: HashMap<BodyKey, Slot>,
     /// The cache keys the last draw wanted; the rest are dropped.
     wanted: Vec<BodyKey>,
+    /// The last preview drawn of each body of the shown request. It stays drawn while a newer
+    /// one renders, after "Load full body" or a collapse, so the lines never shrink to a
+    /// skeleton and back.
+    last_shown: HashMap<(EntryId, BodyKind), Arc<Rendered>>,
     pending: HashMap<(EntryId, BodyKind), Delayed>,
     loads: HashMap<(EntryId, BodyKind), Load>,
     shown: Option<EntryId>,
@@ -175,9 +179,11 @@ impl DetailsState {
                 scroll: "net-details-scroll",
                 section: "net-section",
                 heading: "net-sec",
+                pinned: "net-pinned",
             }),
             cache: HashMap::new(),
             wanted: Vec::new(),
+            last_shown: HashMap::new(),
             pending: HashMap::new(),
             loads: HashMap::new(),
             shown: None,
@@ -429,6 +435,7 @@ impl NetworkView {
             self.details.session = snap.session;
             self.details.loads.clear();
             self.details.pending.clear();
+            self.details.last_shown.clear();
             self.details.shown = None;
             cx.notify();
         }
@@ -589,6 +596,7 @@ impl NetworkView {
         let Some(rec) = rec else {
             self.details.wanted.clear();
             self.details.cache.clear();
+            self.details.last_shown.clear();
             return shell
                 .p(space::S12)
                 .child(
@@ -600,6 +608,7 @@ impl NetworkView {
         };
         if self.details.shown != Some(rec.id) {
             self.details.shown = Some(rec.id);
+            self.details.last_shown.clear();
             self.details.scroll.reset();
         }
         // Waits for bodies that are no longer pending end with them.
@@ -932,7 +941,14 @@ impl NetworkView {
             Some(Slot::Rendering { skeleton, .. }) => *skeleton,
             _ => false,
         };
-        let Some(rendered) = self.rendered(rec, kind, body, cx) else {
+        let rendered = match self.rendered(rec, kind, body, cx) {
+            Some(r) => {
+                self.details.last_shown.insert((rec.id, kind), r.clone());
+                Some(r)
+            }
+            None => self.details.last_shown.get(&(rec.id, kind)).cloned(),
+        };
+        let Some(rendered) = rendered else {
             return col
                 .child(div().h(row::LOG).children(skeleton.then(|| {
                     div()
@@ -980,8 +996,13 @@ impl NetworkView {
         }
         let lines = rendered.lines.clone();
         let colour = Hsla::from(t.text);
-        let list = Lines::new(
+        let section = match kind {
+            BodyKind::Request => "request-body",
+            BodyKind::Response => "response-body",
+        };
+        let list = self.details.scroll.lines(
             sid(format!("{pre}-lines")),
+            section,
             count,
             cx.processor(move |_, range: Range<usize>, _w, _cx| {
                 range

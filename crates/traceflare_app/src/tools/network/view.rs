@@ -2464,4 +2464,483 @@ mod tests {
             assert_eq!(delta(part), 0, "{} rebuilt while scrolling", part.name());
         }
     }
+
+    // ---- the pinned heading and scroll anchoring ----
+
+    /// Every section of a request without an error, in order: key and title.
+    const SECTIONS: [(&str, &str); 7] = [
+        ("overview", "Overview"),
+        ("request-headers", "Request headers"),
+        ("response-headers", "Response headers"),
+        ("request-body", "Request body"),
+        ("response-body", "Response body"),
+        ("timing", "Timing"),
+        ("related", "Related"),
+    ];
+
+    /// Like `open_body`, with enough headers and timing events around the body that every
+    /// section can reach the top edge.
+    fn open_tall<'a>(
+        cx: &'a mut TestAppContext,
+        text: &[u8],
+        width: f32,
+        height: f32,
+    ) -> &'a mut VisualTestContext {
+        use gpui_kit::{px, size};
+        let snap = snapshot(|w, run| {
+            let id = put(w, run, 0, |u| {
+                u.response_headers =
+                    std::iter::once(("content-type".into(), vec!["text/plain".into()]))
+                        .chain((0..60).map(|i| (format!("x-{i}"), vec!["v".into()])))
+                        .collect();
+                u.events = (0..60)
+                    .map(|i| (format!("Event {i}"), SessionTime(i * MS)))
+                    .collect();
+            });
+            w.set_body_state(id, BodyKind::Response, body(text, text.len() as u64));
+        });
+        let (_shell, _view, cx) = open_details_over(cx, snap, 0);
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        frame(cx);
+        cx
+    }
+
+    /// Bounds of `id` in the frame last drawn, without drawing another.
+    fn drawn(cx: &mut VisualTestContext, id: &str) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
+        cx.update(|window, _| window.try_find(id.to_string()).map(|e| e.bounds()))
+    }
+
+    fn drawn_top(cx: &mut VisualTestContext, id: &str) -> gpui_kit::Pixels {
+        drawn(cx, id)
+            .unwrap_or_else(|| panic!("no element {id:?} drawn"))
+            .top()
+    }
+
+    fn section_id(key: &str) -> String {
+        format!("net-section-{key}")
+    }
+
+    /// The index in `SECTIONS` of the section whose box covers the top edge, in the last frame.
+    fn in_view(cx: &mut VisualTestContext) -> usize {
+        let edge = drawn_top(cx, "net-details-scroll");
+        SECTIONS
+            .iter()
+            .position(|(key, _)| {
+                let b = drawn(cx, &section_id(key)).expect("every section is drawn");
+                b.top() <= edge && edge < b.bottom()
+            })
+            .expect("a section covers the top edge")
+    }
+
+    /// Scrolls by `dy` with the pointer over the scroll area.
+    fn scroll_by(cx: &mut VisualTestContext, dy: gpui_kit::Pixels) {
+        crate::test_support::wheel(cx, "net-details-scroll", dy);
+    }
+
+    /// Scrolls so that section `key`'s top is `below` under the top edge.
+    fn scroll_to(cx: &mut VisualTestContext, key: &str, below: gpui_kit::Pixels) {
+        let by = drawn_top(cx, "net-details-scroll") + below - drawn_top(cx, &section_id(key));
+        scroll_by(cx, by);
+    }
+
+    /// Exactly one heading is at the top edge, the pinned copy or the section's own, and it
+    /// names the section in view; at the very top there is no copy.
+    fn one_heading_at_the_edge(cx: &mut VisualTestContext, at: &str) {
+        let edge = drawn_top(cx, "net-details-scroll");
+        let k = in_view(cx);
+        let (key, title) = SECTIONS[k];
+        let own = drawn_top(cx, &section_id(key)) == edge;
+        let pinned = drawn(cx, "net-pinned");
+        let copy = pinned.is_some_and(|b| b.top() == edge);
+        assert!(own != copy, "{at}: own heading {own}, pinned copy {copy}");
+        if let Some(b) = pinned {
+            assert!(b.top() <= edge, "{at}: the copy never sits below the edge");
+            let label =
+                cx.update(|window, _| window.find("net-pinned-toggle").label().map(str::to_string));
+            assert_eq!(label.as_deref(), Some(title), "{at}");
+        }
+    }
+
+    fn exactly_one_heading_at(cx: &mut TestAppContext, width: f32) {
+        use gpui_kit::px;
+        let cx = open_tall(cx, &numbered(200), width, 1000.);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(drawn(cx, "net-pinned").is_none(), "no copy at offset 0");
+        one_heading_at_the_edge(cx, "offset 0");
+        scroll_by(cx, px(-1.));
+        one_heading_at_the_edge(cx, "offset 1");
+        scroll_to(cx, "request-headers", px(-20.));
+        one_heading_at_the_edge(cx, "mid-section");
+        for (key, _) in SECTIONS {
+            scroll_to(cx, key, px(0.));
+            one_heading_at_the_edge(cx, key);
+        }
+        scroll_by(cx, px(-1e6));
+        one_heading_at_the_edge(cx, "the end");
+    }
+
+    #[gpui_kit::test]
+    fn exactly_one_heading_is_at_the_top_edge_beside_the_list(cx: &mut TestAppContext) {
+        exactly_one_heading_at(cx, 1280.);
+    }
+
+    #[gpui_kit::test]
+    fn exactly_one_heading_is_at_the_top_edge_over_the_list(cx: &mut TestAppContext) {
+        exactly_one_heading_at(cx, 960.);
+    }
+
+    #[gpui_kit::test]
+    fn no_heading_is_pinned_when_everything_fits(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        let cx = open_body(cx, b"one line", 1280., 1000.);
+        let start = top(cx, "net-section-overview");
+        scroll_by(cx, px(-100.));
+        assert_eq!(drawn_top(cx, "net-section-overview"), start, "it fits");
+        assert!(drawn(cx, "net-pinned").is_none());
+        one_heading_at_the_edge(cx, "fitting");
+    }
+
+    #[gpui_kit::test]
+    fn the_next_heading_pushes_the_pinned_one_up(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        let cx = open_tall(cx, &numbered(200), 1280., 1000.);
+        scroll_to(cx, "timing", px(60.));
+        let mut pushed = false;
+        for _ in 0..80 {
+            scroll_by(cx, px(-1.));
+            let next = drawn_top(cx, "net-section-timing");
+            let edge = drawn_top(cx, "net-details-scroll");
+            if next > edge {
+                let pinned = drawn(cx, "net-pinned").expect("Response body is pinned");
+                assert!(
+                    pinned.bottom() <= next,
+                    "{pinned:?} overlaps Timing at {next:?}"
+                );
+                pushed |= pinned.top() < edge;
+            }
+        }
+        assert!(pushed, "the copy was pushed up");
+        assert_eq!(SECTIONS[in_view(cx)].0, "timing", "Timing took over");
+    }
+
+    #[gpui_kit::test]
+    fn the_pinned_heading_toggles_and_copies_its_section(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        let text = numbered(500);
+        let cx = open_body(cx, &text, 1280., 1000.);
+        scroll_to(cx, "response-body", px(-2_000.));
+        let pinned = drawn(cx, "net-pinned").expect("Response body is pinned");
+        assert_eq!(pinned.top(), drawn_top(cx, "net-details-scroll"));
+        assert!(
+            pinned.top() >= top(cx, "net-details-close"),
+            "the copy stays under the fixed header"
+        );
+        assert_eq!(
+            label(cx, "net-pinned-toggle").as_deref(),
+            label(cx, "net-sec-response-body").as_deref()
+        );
+        click(cx, "net-pinned-action");
+        assert_eq!(clipboard(cx), String::from_utf8(text).ok());
+        click(cx, "net-pinned-toggle");
+        assert!(!present(cx, "net-body-line-0"), "the body collapsed");
+        assert!(!present(cx, "net-body-line-100"));
+
+        // Just past the heading, the copy covers it: the click reaches the copy only, and the
+        // section collapses once.
+        click(cx, "net-sec-response-body");
+        scroll_to(cx, "response-body", px(-5.));
+        click(cx, "net-pinned-toggle");
+        assert!(!present(cx, "net-body-line-0"), "the body collapsed");
+    }
+
+    #[gpui_kit::test]
+    fn collapsing_from_the_pinned_heading_keeps_it_at_the_top(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        use traceflare_ui::tokens::row;
+        let cx = open_tall(cx, &numbered(2_000), 1280., 1000.);
+        scroll_to(cx, "response-body", px(0.));
+        let under = drawn_top(cx, "net-body-line-0") - drawn_top(cx, "net-section-response-body");
+        scroll_to(cx, "response-body", -row::LOG * 1_000.);
+        click(cx, "net-pinned-toggle");
+        let edge = drawn_top(cx, "net-details-scroll");
+        assert_eq!(drawn_top(cx, "net-section-response-body"), edge);
+        assert_eq!(
+            drawn_top(cx, "net-section-timing"),
+            drawn(cx, "net-section-response-body").unwrap().bottom(),
+            "Timing is right under it"
+        );
+        assert!(drawn(cx, "net-pinned").is_none());
+        click(cx, "net-sec-response-body");
+        assert_eq!(drawn_top(cx, "net-section-response-body"), edge);
+        assert_eq!(
+            drawn_top(cx, "net-body-line-0") - edge,
+            under,
+            "line 0 under it"
+        );
+
+        // A copy pushed part way up stays where it was when it collapses its section.
+        scroll_to(cx, "timing", px(20.));
+        let pinned = drawn(cx, "net-pinned").expect("Response body is pinned");
+        assert!(pinned.top() < edge, "pushed up");
+        click(cx, "net-pinned-toggle");
+        assert_eq!(drawn_top(cx, "net-section-response-body"), pinned.top());
+
+        // In the flow, a heading keeps its place on screen.
+        scroll_to(cx, "request-body", px(300.));
+        let at = drawn_top(cx, "net-section-response-body");
+        click(cx, "net-sec-response-body");
+        assert_eq!(drawn_top(cx, "net-section-response-body"), at);
+        click(cx, "net-sec-response-body");
+        assert_eq!(drawn_top(cx, "net-section-response-body"), at);
+    }
+
+    #[gpui_kit::test]
+    fn expanding_a_large_body_shows_its_lines_in_place_at_once(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        use traceflare_ui::tokens::row;
+        let cx = open_tall(cx, &numbered(5_000), 1280., 1000.);
+        scroll_to(cx, "response-body", px(0.));
+        let under = drawn_top(cx, "net-body-line-0") - drawn_top(cx, "net-section-response-body");
+        scroll_to(cx, "response-body", -row::LOG * 3_000.);
+        click(cx, "net-pinned-toggle");
+        let edge = drawn_top(cx, "net-details-scroll");
+        // The collapsed body's preview renders again; every frame until it lands shows line 0
+        // right under the heading at the top edge.
+        cx.update(|window, cx| window.click("net-sec-response-body", cx));
+        loop {
+            let more = cx.executor().tick();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(drawn_top(cx, "net-section-response-body"), edge);
+            assert!(drawn(cx, "net-body-skeleton").is_none(), "no skeleton");
+            assert_eq!(drawn_top(cx, "net-body-line-0") - edge, under);
+            if !more {
+                break;
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_line_at_the_top_survives_the_switch_to_the_overlay(cx: &mut TestAppContext) {
+        use gpui_kit::{px, size};
+        let cx = open_tall(cx, &numbered(2_000), 1280., 1000.);
+        scroll_to(cx, "response-body", px(-12_345.));
+        let before = line_at_the_edge(cx, 0..2_000);
+        for width in [960., 1280.] {
+            cx.simulate_resize(size(px(width), px(1000.)));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(line_at_the_edge(cx, 0..2_000), before, "at {width}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn content_above_a_toggled_heading_does_not_move(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        let cx = open_tall(cx, &numbered(2_000), 1280., 1000.);
+        scroll_to(cx, "response-body", px(300.));
+        let above = ["net-section-response-headers", "net-section-request-body"]
+            .map(|id| drawn_top(cx, id));
+        for _ in 0..2 {
+            click(cx, "net-sec-response-body");
+            let now = ["net-section-response-headers", "net-section-request-body"]
+                .map(|id| drawn_top(cx, id));
+            assert_eq!(now, above);
+        }
+    }
+
+    /// The body line at the top edge and how far its top is above the edge.
+    fn line_at_the_edge(
+        cx: &mut VisualTestContext,
+        range: std::ops::Range<usize>,
+    ) -> (usize, gpui_kit::Pixels) {
+        let edge = drawn_top(cx, "net-details-scroll");
+        cx.update(|window, _| {
+            range
+                .into_iter()
+                .find_map(|i| {
+                    let b = window.try_find(line_id(i))?.bounds();
+                    (b.top() <= edge && edge < b.bottom()).then(|| (i, edge - b.top()))
+                })
+                .expect("a body line at the top edge")
+        })
+    }
+
+    #[gpui_kit::test]
+    fn content_arriving_above_the_view_keeps_it_still(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        let text = numbered(500);
+        let (_shell, _view, cx, h, mut w, run) = connected_with(cx, |w, run| {
+            let id = put(w, run, 0, |u| u.end = None);
+            w.set_body_state(id, BodyKind::Response, body(&text, text.len() as u64));
+        });
+        cx.simulate_resize(gpui_kit::size(px(1280.), px(1000.)));
+        cx.run_until_parked();
+        frame(cx);
+        scroll_to(cx, "response-body", px(-3_000.));
+        let before = line_at_the_edge(cx, 0..500);
+        put(&mut w, run, 0, |u| {
+            u.response_headers = (0..80)
+                .map(|i| (format!("x-{i}"), vec!["v".into()]))
+                .collect();
+        });
+        h.snaps.send(w.publish()).unwrap();
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            present(cx, "net-response-headers-79"),
+            "the headers arrived"
+        );
+        assert_eq!(SECTIONS[in_view(cx)].0, "response-body");
+        assert_eq!(line_at_the_edge(cx, 0..500), before);
+
+        // At the top, the view stays at the top.
+        scroll_by(cx, px(1e6));
+        put(&mut w, run, 0, |u| {
+            u.request_headers = (0..40)
+                .map(|i| (format!("y-{i}"), vec!["v".into()]))
+                .collect();
+        });
+        h.snaps.send(w.publish()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            top(cx, "net-section-overview"),
+            top(cx, "net-details-scroll")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn loading_the_full_body_keeps_the_line_at_the_top(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        use traceflare_ui::tokens::row;
+        let full: Vec<u8> = (0..3_000)
+            .map(|i| format!("full {i}\n"))
+            .collect::<String>()
+            .into_bytes();
+        let cut = numbered(1_000);
+        let (_shell, view, cx, h, mut w, run) = connected_with(cx, |w, run| {
+            let id = put(w, run, 0, |_| {});
+            w.set_body_state(id, BodyKind::Response, body(&cut, full.len() as u64));
+        });
+        cx.simulate_resize(gpui_kit::size(px(1280.), px(1000.)));
+        cx.run_until_parked();
+        frame(cx);
+        let lines = drawn_top(cx, "net-body-line-0");
+        let by = drawn_top(cx, "net-details-scroll") - lines - row::LOG * 400. - px(7.);
+        scroll_by(cx, by);
+        let before = line_at_the_edge(cx, 0..1_000);
+        assert_eq!(before, (400, px(7.)));
+        view.update(cx, |v, cx| v.load_full_selected(cx));
+        w.store_full_body(EntryId { run, seq: 0 }, BodyKind::Response, full);
+        h.snaps.send(w.publish()).unwrap();
+        // Every frame until the new preview lands, and the one after.
+        let mut handover = 0;
+        loop {
+            let more = cx.executor().tick();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(SECTIONS[in_view(cx)].0, "response-body");
+            assert_eq!(line_at_the_edge(cx, 0..3_000), before);
+            let new = cx.update(|window, _| {
+                window
+                    .try_find(line_id(400))
+                    .and_then(|e| e.label().map(str::to_string))
+            });
+            if drawn(cx, "net-body-truncated").is_none() && new.as_deref() == Some("line 400") {
+                handover += 1;
+            }
+            if !more {
+                break;
+            }
+        }
+        assert!(
+            handover > 0,
+            "a frame drew the old lines under the new body"
+        );
+        assert_eq!(text_of(cx, &line_id(400)).as_deref(), Some("full 400"));
+        assert_eq!(line_at_the_edge(cx, 0..3_000), before);
+    }
+
+    #[gpui_kit::test]
+    fn a_handover_frame_builds_only_visible_lines(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        let cx = open_tall(cx, &huge_body(), 1280., 1000.);
+        scroll_to(cx, "timing", px(30.));
+        let mut pushed = false;
+        for _ in 0..60 {
+            scroll_by(cx, px(-1.));
+            pushed |= drawn(cx, "net-pinned")
+                .is_some_and(|b| b.top() < drawn_top(cx, "net-details-scroll"));
+            let (built, bound) = lines_in_a_frame(cx);
+            assert!(built <= bound, "{built} lines on a handover frame");
+        }
+        assert!(pushed, "the steps crossed a handover");
+    }
+
+    /// `n` wheel steps of -120 px over `over`, timing each event and the frame that shows it.
+    fn timed_wheels(
+        cx: &mut VisualTestContext,
+        over: gpui_kit::Point<gpui_kit::Pixels>,
+        n: usize,
+        frames: &mut Vec<std::time::Duration>,
+        draws: &mut Vec<std::time::Duration>,
+    ) {
+        use gpui_kit::px;
+        use std::time::Instant;
+        for _ in 0..n {
+            let start = Instant::now();
+            cx.simulate_event(gpui_kit::ScrollEvent {
+                position: over,
+                delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-120.))),
+                modifiers: gpui_kit::Modifiers::none(),
+                ..Default::default()
+            });
+            let draw = Instant::now();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            draws.push(draw.elapsed());
+            frames.push(start.elapsed());
+        }
+    }
+
+    /// Wheels through the largest body a preview has and times each frame.
+    #[gpui_kit::test]
+    #[cfg_attr(debug_assertions, ignore)]
+    fn details_scroll_budget(cx: &mut TestAppContext) {
+        use gpui_kit::px;
+        use std::time::Duration;
+        let cx = open_body(cx, &huge_body(), 1800., 1000.);
+        to_the_body(cx);
+        let over = crate::test_support::bounds_of(cx, "net-details-scroll").center();
+        let (mut frames, mut draws) = (Vec::new(), Vec::new());
+        let body = traceflare_ui::tokens::row::LOG * HUGE_LINES as f32;
+        // Stretches at the start, the middle and the end of the body; the jumps are not timed.
+        for jumps in [vec![], vec![-body / 2.], vec![px(-1e9), px(84_000.)]] {
+            for dy in jumps {
+                scroll_by(cx, dy);
+            }
+            timed_wheels(cx, over, 700, &mut frames, &mut draws);
+        }
+        assert!(
+            present(cx, &line_id(HUGE_LINES - 1)),
+            "the wheel reached the end"
+        );
+        let p99 = |v: &mut Vec<Duration>| {
+            v.sort();
+            (v[v.len() * 99 / 100], v[v.len() - 1])
+        };
+        let (frame_p99, frame_max) = p99(&mut frames);
+        let (draw_p99, _) = p99(&mut draws);
+        println!(
+            "details_scroll_budget: frame p99 {frame_p99:?}, max {frame_max:?}; \
+             UI-thread draw p99 {draw_p99:?}"
+        );
+        traceflare_store::budget::check(frame_p99 <= Duration::from_micros(8_300), || {
+            format!("details scroll frame p99 {frame_p99:?}")
+        });
+        traceflare_store::budget::check(frame_max <= Duration::from_micros(16_700), || {
+            format!("details scroll frame max {frame_max:?}")
+        });
+        traceflare_store::budget::check(draw_p99 <= Duration::from_micros(4_000), || {
+            format!("details scroll UI-thread p99 {draw_p99:?}")
+        });
+    }
 }

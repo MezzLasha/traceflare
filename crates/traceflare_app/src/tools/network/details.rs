@@ -10,6 +10,9 @@ use super::view::NetworkView;
 use crate::nav::{Location, Page, Selection, Tool};
 use crate::settings::settings;
 use crate::tools::OpenLocation;
+use crate::tools::details_scroll::{
+    HeadingAction, Lines, ScrollIds, ScrollState, Section, action_button, details_scroll,
+};
 use crate::tools::related::{Kind, RelatedState, link};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Size;
@@ -19,17 +22,17 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Hsla, Image, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Task, TestSupportExt as _, UniformListScrollHandle, div, img, relative,
-    uniform_list,
+    StyledImage as _, Task, TestSupportExt as _, div, img, relative,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use traceflare_capture::ConnStatus;
 use traceflare_store::net::{Body, BodyKind, BodyState, HttpRecord};
 use traceflare_store::time::{EntryId, RunId};
 use traceflare_ui::theme::TokensExt as _;
-use traceflare_ui::tokens::{alpha, font, layout, motion, radius, row, space};
+use traceflare_ui::tokens::{alpha, font, layout, motion, row, space};
 
 #[cfg(test)]
 thread_local! {
@@ -37,8 +40,6 @@ thread_local! {
     pub(crate) static RENDER_JOBS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The most body lines shown at once; the list scrolls inside this height.
-const BODY_ROWS: usize = 24;
 /// The most headers listed per section.
 const HEADERS_MAX: usize = 200;
 /// Images larger than this show the hex fallback instead of being decoded.
@@ -152,13 +153,13 @@ struct Load {
 /// The details pane's state.
 pub(super) struct DetailsState {
     pub(super) open: bool,
-    collapsed: HashSet<&'static str>,
+    /// The sections' scroll area, with the sections the user collapsed.
+    scroll: ScrollState,
     cache: HashMap<BodyKey, Slot>,
     /// The cache keys the last draw wanted; the rest are dropped.
     wanted: Vec<BodyKey>,
     pending: HashMap<(EntryId, BodyKind), Delayed>,
     loads: HashMap<(EntryId, BodyKind), Load>,
-    scroll: [UniformListScrollHandle; 2],
     shown: Option<EntryId>,
     /// The frame that processed the response and the log lines during the request.
     pub(super) related: RelatedState,
@@ -170,24 +171,18 @@ impl DetailsState {
     pub(super) fn new() -> Self {
         Self {
             open: false,
-            collapsed: HashSet::new(),
+            scroll: ScrollState::new(ScrollIds {
+                scroll: "net-details-scroll",
+                section: "net-section",
+                heading: "net-sec",
+            }),
             cache: HashMap::new(),
             wanted: Vec::new(),
             pending: HashMap::new(),
             loads: HashMap::new(),
-            scroll: [
-                UniformListScrollHandle::new(),
-                UniformListScrollHandle::new(),
-            ],
             shown: None,
             related: RelatedState::default(),
             session: 0,
-        }
-    }
-
-    fn toggle(&mut self, section: &'static str) {
-        if !self.collapsed.remove(section) {
-            self.collapsed.insert(section);
         }
     }
 
@@ -195,13 +190,6 @@ impl DetailsState {
         if let Some(slot @ Slot::Rendering { .. }) = self.cache.get_mut(key) {
             *slot = Slot::Ready(Arc::new(rendered));
         }
-    }
-}
-
-fn kind_index(kind: BodyKind) -> usize {
-    match kind {
-        BodyKind::Request => 0,
-        BodyKind::Response => 1,
     }
 }
 
@@ -612,10 +600,7 @@ impl NetworkView {
         };
         if self.details.shown != Some(rec.id) {
             self.details.shown = Some(rec.id);
-            self.details.scroll = [
-                UniformListScrollHandle::new(),
-                UniformListScrollHandle::new(),
-            ];
+            self.details.scroll.reset();
         }
         // Waits for bodies that are no longer pending end with them.
         self.details
@@ -732,133 +717,77 @@ impl NetworkView {
                     ),
             );
 
-        let mut sections: Vec<AnyElement> = Vec::new();
-        sections.push(self.section(
+        let mut sections: Vec<Section<Self>> = Vec::new();
+        let r = rec.clone();
+        sections.push(Section::new(
             "overview",
             "Overview",
-            None,
-            |this, cx| this.overview(&rec, cx),
-            cx,
+            move |this: &mut Self, cx| this.overview(&r, cx),
         ));
         if rec.error.is_some() {
-            sections.push(self.section("error", "Error", None, |_, cx| error_body(&rec, cx), cx));
+            let r = rec.clone();
+            sections.push(Section::new("error", "Error", move |_, cx| {
+                error_body(&r, cx)
+            }));
         }
-        sections.push(self.section(
+        let r = rec.clone();
+        sections.push(Section::new(
             "request-headers",
             "Request headers",
-            None,
-            |_, cx| headers_body("net-request-headers", &rec.request_headers, cx),
-            cx,
+            move |_, cx| headers_body("net-request-headers", &r.request_headers, cx),
         ));
-        sections.push(self.section(
+        let r = rec.clone();
+        sections.push(Section::new(
             "response-headers",
             "Response headers",
-            None,
-            |_, cx| headers_body("net-response-headers", &rec.response_headers, cx),
-            cx,
+            move |_, cx| headers_body("net-response-headers", &r.response_headers, cx),
         ));
-        for (section, title, kind) in [
-            ("request-body", "Request body", BodyKind::Request),
-            ("response-body", "Response body", BodyKind::Response),
+        for (key, title, kind, copy_id) in [
+            (
+                "request-body",
+                "Request body",
+                BodyKind::Request,
+                "net-request-copy-body",
+            ),
+            (
+                "response-body",
+                "Response body",
+                BodyKind::Response,
+                "net-copy-body",
+            ),
         ] {
-            let copy = match rec.body(kind) {
-                BodyState::Captured(b) => Some((kind, b.bytes.clone())),
-                _ => None,
-            };
-            sections.push(self.section(
-                section,
-                title,
-                copy,
-                |this, cx| this.body_content(&rec, kind, connected, cx),
-                cx,
-            ));
+            let r = rec.clone();
+            let mut section = Section::new(key, title, move |this: &mut Self, cx| {
+                this.body_content(&r, kind, connected, cx)
+            });
+            if let BodyState::Captured(b) = rec.body(kind) {
+                let bytes = b.bytes.clone();
+                section.action = Some(HeadingAction {
+                    id: copy_id,
+                    label: "Copy body",
+                    run: Rc::new(move |this: &mut Self, cx: &mut Context<Self>| {
+                        this.copy_body(bytes.clone(), cx)
+                    }),
+                });
+            }
+            sections.push(section);
         }
-        sections.push(self.section("timing", "Timing", None, |_, cx| timing_body(&rec, cx), cx));
-        sections.push(self.section(
+        let r = rec.clone();
+        sections.push(Section::new("timing", "Timing", move |_, cx| {
+            timing_body(&r, cx)
+        }));
+        let r = rec.clone();
+        sections.push(Section::new(
             "related",
             "Related",
-            None,
-            |this, cx| this.related_body(&rec, cx),
-            cx,
+            move |this: &mut Self, cx| this.related_body(&r, cx),
         ));
+        let scroll = details_scroll(self, |this| &mut this.details.scroll, sections, cx);
         let wanted = std::mem::take(&mut self.details.wanted);
         self.details.cache.retain(|k, _| wanted.contains(k));
         self.details.wanted = wanted;
 
-        shell
-            .child(header)
-            .child(
-                div()
-                    .id("net-details-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .children(sections),
-            )
-            .into_any_element()
-    }
-
-    /// A collapsible section; `copy` adds a "Copy body" button for that body.
-    fn section(
-        &mut self,
-        id: &'static str,
-        title: &'static str,
-        copy: Option<(BodyKind, Arc<[u8]>)>,
-        content: impl FnOnce(&mut Self, &mut Context<Self>) -> AnyElement,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let t = *cx.tokens();
-        let collapsed = self.details.collapsed.contains(id);
-        let toggle = div()
-            .id(sid(format!("net-sec-{id}")))
-            .test_support()
-            .aria_label(title)
-            .flex_1()
-            .flex()
-            .items_center()
-            .gap(space::S6)
-            .cursor_pointer()
-            .text_size(font::LABEL)
-            .font_weight(font::SEMIBOLD)
-            .text_color(Hsla::from(t.text_muted))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.details.toggle(id);
-                cx.notify();
-            }))
-            .child(if collapsed { "\u{25b8}" } else { "\u{25be}" })
-            .child(title);
-        let copy_button = copy.map(|(kind, bytes)| {
-            let button_id = match kind {
-                BodyKind::Response => "net-copy-body",
-                BodyKind::Request => "net-request-copy-body",
-            };
-            action_button(button_id, "Copy body", &t)
-                .on_click(cx.listener(move |this, _, _, cx| this.copy_body(bytes.clone(), cx)))
-        });
-        let body = (!collapsed).then(|| content(self, cx));
-        div()
-            .id(sid(format!("net-section-{id}")))
-            .test_support()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .gap(space::S6)
-            .px(space::S12)
-            .py(space::S8)
-            .border_b(layout::BORDER)
-            .border_color(Hsla::from(t.border))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S8)
-                    .child(toggle)
-                    .children(copy_button),
-            )
-            .children(body)
-            .into_any_element()
+        shell.child(header).child(scroll).into_any_element()
     }
 
     fn overview(&mut self, rec: &HttpRecord, cx: &mut Context<Self>) -> AnyElement {
@@ -1051,7 +980,7 @@ impl NetworkView {
         }
         let lines = rendered.lines.clone();
         let colour = Hsla::from(t.text);
-        let list = uniform_list(
+        let list = Lines::new(
             sid(format!("{pre}-lines")),
             count,
             cx.processor(move |_, range: Range<usize>, _w, _cx| {
@@ -1071,16 +1000,8 @@ impl NetworkView {
                     })
                     .collect::<Vec<_>>()
             }),
-        )
-        .track_scroll(&self.details.scroll[kind_index(kind)])
-        .size_full();
-        col.child(
-            div()
-                .h(row::LOG * count.min(BODY_ROWS) as f32)
-                .flex_none()
-                .child(list),
-        )
-        .into_any_element()
+        );
+        col.child(list).into_any_element()
     }
 
     fn load_button(
@@ -1169,27 +1090,6 @@ fn fallback_hex(
                 }),
         )
         .into_any_element()
-}
-
-fn action_button(
-    id: &'static str,
-    label: &'static str,
-    t: &traceflare_ui::tokens::Palette,
-) -> impl IntoElement + gpui_kit::StatefulInteractiveElement + gpui_kit::Styled + gpui_kit::ParentElement
-{
-    div()
-        .id(id)
-        .test_support()
-        .aria_label(label)
-        .flex_none()
-        .px(space::S8)
-        .py(space::S2)
-        .rounded(radius::CONTROL)
-        .bg(Hsla::from(t.elevated))
-        .text_size(font::LABEL)
-        .text_color(Hsla::from(t.text))
-        .cursor_pointer()
-        .child(label)
 }
 
 fn meta(

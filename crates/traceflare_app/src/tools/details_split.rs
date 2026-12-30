@@ -181,6 +181,26 @@ impl DetailsSplit {
                 window.focus(target, cx);
             }
         }
+        // A header button can disappear with its record while it has the focus, leaving keys on
+        // an undrawn handle. Check after the frame draws, because a cached pane builds its
+        // elements after this.
+        let focused = self
+            .header_buttons
+            .borrow()
+            .values()
+            .find(|handle| handle.is_focused(window))
+            .cloned();
+        if let Some(control) = focused {
+            let pane = pane_focus.as_ref().map(|(_, handle)| handle.clone());
+            let list = list_focus.clone();
+            window.defer(cx, move |window, cx| {
+                if control.is_focused(window)
+                    && !pane.is_some_and(|pane| pane.contains(&control, window))
+                {
+                    window.focus(&list, cx);
+                }
+            });
+        }
         let pane = pane.zip(pane_focus.as_ref());
 
         let owner = cx.entity_id();
@@ -1694,6 +1714,21 @@ mod tests {
                 sel >= first && sel < end,
                 "{case:?}: selected row {sel} stays in view ({first}..{end}) after closing"
             );
+        }
+    }
+
+    per_list_tool! {
+        fn back_to_placeholder_moves_focus_from_a_header_button(case, cx) {
+            let (shell, cx) = case.open(cx, 1280.);
+            assert!(case.tab_to(case.close(), 20, cx));
+            press(cx, "cmd-[", "ctrl-[");
+            frame(cx);
+            let state = case.state(&shell, cx);
+            assert!(state.selected.is_none(), "{case:?}: went back to no selection");
+            assert!(state.open, "{case:?}: placeholder stays open side by side");
+            assert!(!exists(cx, case.close()), "{case:?}: header buttons are not drawn");
+            assert!(Case::focus_is_live(&shell, cx), "{case:?}: focus is on screen");
+            assert!(case.list_focused(&shell, cx), "{case:?}: focus moved to the list");
         }
     }
 }

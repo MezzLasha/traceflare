@@ -365,6 +365,7 @@ mod tests {
         bounds_of, drag_divider, exists, frame_at, log_at, open_shell_snapshot, press, request,
         snapshot,
     };
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{
         Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
@@ -1865,6 +1866,33 @@ mod tests {
                 Case::Performance => unreachable!(),
             }
             assert!(!exists(cx, case.overlay()), "{case:?}: one click only selects");
+        }
+    }
+
+    per_tool! {
+        fn resizing_while_the_palette_is_open_keeps_a_working_focus(case, cx) {
+            let (shell, cx) = case.open(cx, 1280.);
+            let at = bounds_of(cx, case.pane());
+            cx.simulate_click(
+                point(at.center().x, at.bottom() - px(20.)),
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+            frame(cx);
+            assert!(!case.list_focused(&shell, cx), "{case:?}: the pane took the focus");
+            press(cx, "cmd-k", "ctrl-k");
+            frame(cx);
+            resize(cx, case.narrow());
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            frame(cx);
+            assert!(Case::focus_is_live(&shell, cx), "{case:?}: focus is on screen");
+            press(cx, "cmd-k", "ctrl-k");
+            frame(cx);
+            assert!(
+                cx.update(|w, cx| w.has_active_dialog(cx)),
+                "{case:?}: Cmd-K still opens the palette afterwards"
+            );
         }
     }
 }

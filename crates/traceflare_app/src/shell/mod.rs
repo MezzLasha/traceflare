@@ -778,9 +778,18 @@ impl MainWindow {
             self.page_changed = true;
             return;
         }
-        let placed_elsewhere = window.focused(cx).is_some_and(|f| f != self.focus);
-        if !placed_elsewhere && let Some(handle) = before.focused {
-            window.focus(&handle, cx);
+        let placed_elsewhere = window
+            .focused(cx)
+            .is_some_and(|f| f != self.focus && self.focus.contains(&f, window));
+        if !placed_elsewhere {
+            // Only return focus to a handle that is still drawn: a resize or update while the
+            // palette was open can replace it, and focusing an undrawn handle leaves shortcuts
+            // dead.
+            let target = before
+                .focused
+                .filter(|handle| self.focus.contains(handle, window))
+                .unwrap_or_else(|| self.focus.clone());
+            window.focus(&target, cx);
         }
     }
 

@@ -787,10 +787,18 @@ impl Render for NetworkView {
                 )
                 .into_any_element()
         };
-        // Over the list, the pane shows nothing until a request is selected.
+        // Over the list, there is no placeholder, so losing the selection closes the details.
+        let layout = self.split.layout(window);
+        if self.details.open
+            && self.selected.is_none()
+            && self.pending.is_none()
+            && layout == Layout::Overlay
+        {
+            self.details.open = false;
+        }
         let pane = (self.details.open
             && !self.filtered.is_empty()
-            && (self.selected.is_some() || self.split.layout(window) == Layout::SideBySide))
+            && (self.selected.is_some() || layout == Layout::SideBySide))
             .then(|| self.render_details(cx));
         let content = self
             .split

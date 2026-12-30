@@ -1384,14 +1384,14 @@ mod tests {
             cx.run_until_parked();
             frame(cx);
             let state = case.state(&shell, cx);
-            assert!(state.open && state.selected.is_none(), "{state:?}");
+            assert!(!state.open && state.selected.is_none(), "{state:?}");
             assert!(!exists(cx, case.overlay()), "no overlay without a selection");
             assert!(!exists(cx, case.pane()), "and no placeholder");
             let (list, body) = (bounds_of(cx, case.list()), bounds_of(cx, case.body()));
             assert_eq!((list.left(), list.right()), (body.left(), body.right()));
-            // Side by side the placeholder stays.
+            // Widening afterwards does not re-open the closed details.
             resize(cx, 1280.);
-            assert!(exists(cx, case.pane()));
+            assert!(!exists(cx, case.pane()));
         }
     }
 
@@ -1801,6 +1801,70 @@ mod tests {
             assert!(exists(cx, empty_id), "{case:?}: empty state is shown");
             assert!(Case::focus_is_live(&shell, cx), "{case:?}: focus is on screen");
             assert!(case.list_focused(&shell, cx), "{case:?}: focus is on the empty list");
+        }
+    }
+
+    per_list_tool! {
+        fn losing_selection_under_the_overlay_closes_details_and_keeps_filter_focus(case, cx) {
+            let (shell, cx) = case.show(cx, 1280.);
+            resize(cx, case.narrow());
+            case.open_details(&shell, cx);
+            assert!(exists(cx, case.overlay()));
+            press(cx, "cmd-f", "ctrl-f");
+            frame(cx);
+            let filter_focused = |cx: &mut VisualTestContext| match case {
+                Case::Network => {
+                    let view = shell.read_with(cx, |s, _| s.network_view().clone());
+                    cx.update(|w, cx| view.read(cx).filter_focused(w, cx))
+                }
+                Case::Logs => {
+                    let view = shell.read_with(cx, |s, _| s.logs_view().clone());
+                    cx.update(|w, cx| view.read(cx).search_focused(w, cx))
+                }
+                Case::Performance => unreachable!(),
+            };
+            assert!(filter_focused(cx), "{case:?}: filter input has the focus");
+            let query = match case {
+                Case::Network => "item/1",
+                Case::Logs => "1000",
+                Case::Performance => unreachable!(),
+            };
+            cx.simulate_input(query);
+            cx.run_until_parked();
+            frame(cx);
+            let state = case.state(&shell, cx);
+            assert!(state.selected.is_none(), "{case:?}: filter dropped the selection");
+            assert!(!state.open, "{case:?}: details closed in the overlay layout");
+            assert!(!exists(cx, case.overlay()), "{case:?}: overlay is gone");
+            assert!(filter_focused(cx), "{case:?}: filter input kept its focus");
+            match case {
+                Case::Network => click(cx, ("row", 1usize)),
+                Case::Logs => click(cx, "log-row-1"),
+                Case::Performance => unreachable!(),
+            }
+            assert!(!exists(cx, case.overlay()), "{case:?}: one click only selects");
+        }
+    }
+
+    per_list_tool! {
+        fn narrowing_a_placeholder_pane_closes_details(case, cx) {
+            let (shell, cx) = case.open(cx, 1280.);
+            press(cx, "cmd-[", "ctrl-[");
+            frame(cx);
+            let side = case.state(&shell, cx);
+            assert!(side.selected.is_none(), "{case:?}: selection cleared");
+            assert!(side.open, "{case:?}: placeholder stays open side by side");
+            assert!(exists(cx, case.pane()), "{case:?}: placeholder is drawn side by side");
+            resize(cx, case.narrow());
+            let narrow = case.state(&shell, cx);
+            assert!(!narrow.open, "{case:?}: narrowing closes the hidden details");
+            assert!(!exists(cx, case.overlay()), "{case:?}: overlay is not drawn");
+            match case {
+                Case::Network => click(cx, ("row", 1usize)),
+                Case::Logs => click(cx, "log-row-1"),
+                Case::Performance => unreachable!(),
+            }
+            assert!(!exists(cx, case.overlay()), "{case:?}: one click only selects");
         }
     }
 }

@@ -1446,9 +1446,16 @@ impl Render for LogsView {
             self.rows_list(cx)
         };
         let list = self.list_area(body, cx);
-        // Over the list, the pane shows nothing until a line is selected.
-        let pane = (self.details_open
-            && (self.selected.is_some() || self.split.layout(window) == Layout::SideBySide))
+        // Over the list, there is no placeholder, so losing the selection closes the details.
+        let layout = self.split.layout(window);
+        if self.details_open
+            && self.selected.is_none()
+            && self.pending.is_none()
+            && layout == Layout::Overlay
+        {
+            self.details_open = false;
+        }
+        let pane = (self.details_open && (self.selected.is_some() || layout == Layout::SideBySide))
             .then(|| self.render_details(cx));
         let content = self.split.render(list, &self.focus, pane, window, cx);
         div()

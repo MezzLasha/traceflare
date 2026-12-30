@@ -1731,4 +1731,76 @@ mod tests {
             assert!(case.list_focused(&shell, cx), "{case:?}: focus moved to the list");
         }
     }
+
+    #[gpui_kit::test]
+    fn back_to_an_empty_network_list_keeps_a_working_focus(cx: &mut TestAppContext) {
+        let case = Case::Network;
+        let (shell, cx) = case.show(cx, 1280.);
+        let far = Location {
+            page: Page::Tool(Tool::Network),
+            selection: None,
+            range: Some(TimeRange::new(
+                SessionTime(900_000_000 * MS),
+                SessionTime(900_001_000 * MS),
+            )),
+        };
+        shell.update_in(cx, |s, w, cx| s.navigate(far, w, cx));
+        cx.run_until_parked();
+        frame(cx);
+        assert!(exists(cx, "net-empty"));
+        let id = shell.read_with(cx, |s, cx| {
+            s.session().read(cx).snapshot().net.request(ROW).id
+        });
+        let to = Location {
+            page: Page::Tool(Tool::Network),
+            selection: Some(Selection::Request(id)),
+            range: None,
+        };
+        shell.update_in(cx, |s, w, cx| s.navigate(to, w, cx));
+        cx.run_until_parked();
+        frame(cx);
+        case.focus_list(&shell, cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        frame(cx);
+        assert!(exists(cx, case.pane()));
+        assert!(case.tab_to(case.close(), 20, cx));
+        for _ in 0..3 {
+            if !exists(cx, "net-empty") {
+                press(cx, "cmd-[", "ctrl-[");
+                frame(cx);
+            }
+        }
+        assert!(exists(cx, "net-empty"), "back at the empty range");
+        assert!(Case::focus_is_live(&shell, cx), "focus is on screen");
+        assert!(case.list_focused(&shell, cx), "focus is on the empty list");
+    }
+
+    per_list_tool! {
+        fn filtering_to_an_empty_list_from_the_pane_keeps_a_working_focus(case, cx) {
+            let (shell, cx) = case.open(cx, 1280.);
+            assert!(case.tab_to(case.close(), 20, cx));
+            match case {
+                Case::Network => {
+                    let view = shell.read_with(cx, |s, _| s.network_view().clone());
+                    view.update_in(cx, |v, w, cx| v.set_filter_text("no-such-match", w, cx));
+                }
+                Case::Logs => {
+                    let view = shell.read_with(cx, |s, _| s.logs_view().clone());
+                    view.update_in(cx, |v, w, cx| v.set_search("no-such-match", false, w, cx));
+                }
+                Case::Performance => unreachable!(),
+            }
+            cx.run_until_parked();
+            frame(cx);
+            let empty_id = match case {
+                Case::Network => "net-empty",
+                Case::Logs => "logs-clear-filters",
+                Case::Performance => unreachable!(),
+            };
+            assert!(exists(cx, empty_id), "{case:?}: empty state is shown");
+            assert!(Case::focus_is_live(&shell, cx), "{case:?}: focus is on screen");
+            assert!(case.list_focused(&shell, cx), "{case:?}: focus is on the empty list");
+        }
+    }
 }

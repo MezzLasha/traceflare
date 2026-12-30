@@ -141,6 +141,14 @@ impl DetailsSplit {
         layout_at(self.inset.get(), window.viewport_size().width, self.floor)
     }
 
+    /// The focus handle of the drawn pane container, or `None` when no pane is open.
+    pub fn pane_focus(&self) -> Option<FocusHandle> {
+        self.pane_focus
+            .borrow()
+            .as_ref()
+            .map(|(_, handle)| handle.clone())
+    }
+
     /// `list` alone, beside `pane`, or under `pane`, by [`Self::layout`]. If the pane holds focus,
     /// a layout switch keeps it on the same header button or moves it to the new pane container.
     /// Closing moves it to `list_focus`.
@@ -1680,6 +1688,8 @@ mod tests {
             let during = bounds_of(cx, case.list()).size.height;
             assert_eq!(before, during, "{case:?}: covered list keeps its height");
             if matches!(case, Case::Performance) {
+                // Performance clears its selection when the pane closes and does not step through
+                // rows with arrow keys while the overlay is open.
                 return;
             }
             let visible_window = |cx: &mut VisualTestContext| {
@@ -1871,28 +1881,77 @@ mod tests {
 
     per_tool! {
         fn resizing_while_the_palette_is_open_keeps_a_working_focus(case, cx) {
-            let (shell, cx) = case.open(cx, 1280.);
-            let at = bounds_of(cx, case.pane());
-            cx.simulate_click(
-                point(at.center().x, at.bottom() - px(20.)),
-                Modifiers::none(),
-            );
-            cx.run_until_parked();
-            frame(cx);
-            assert!(!case.list_focused(&shell, cx), "{case:?}: the pane took the focus");
-            press(cx, "cmd-k", "ctrl-k");
-            frame(cx);
-            resize(cx, case.narrow());
-            cx.simulate_keystrokes("escape");
-            cx.run_until_parked();
-            frame(cx);
-            assert!(Case::focus_is_live(&shell, cx), "{case:?}: focus is on screen");
-            press(cx, "cmd-k", "ctrl-k");
-            frame(cx);
-            assert!(
-                cx.update(|w, cx| w.has_active_dialog(cx)),
-                "{case:?}: Cmd-K still opens the palette afterwards"
-            );
+            for (from, to) in [(1280., case.narrow()), (case.narrow(), 1280.)] {
+                let (shell, cx) = case.open(cx, from);
+                let at = bounds_of(cx, case.pane());
+                cx.simulate_click(
+                    point(at.center().x, at.bottom() - px(20.)),
+                    Modifiers::none(),
+                );
+                cx.run_until_parked();
+                frame(cx);
+                assert!(
+                    !case.list_focused(&shell, cx),
+                    "{case:?} ({from} -> {to}): the pane took the focus"
+                );
+                press(cx, "cmd-k", "ctrl-k");
+                frame(cx);
+                resize(cx, to);
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
+                frame(cx);
+                assert!(
+                    Case::focus_is_live(&shell, cx),
+                    "{case:?} ({from} -> {to}): focus is on screen"
+                );
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
+                frame(cx);
+                assert!(
+                    !exists(cx, case.pane()),
+                    "{case:?} ({from} -> {to}): Esc closed the details pane"
+                );
+                assert!(
+                    case.list_focused(&shell, cx),
+                    "{case:?} ({from} -> {to}): focus returned to the list"
+                );
+                match case {
+                    Case::Network | Case::Logs => {
+                        let before = case.state(&shell, cx).selected;
+                        cx.simulate_keystrokes("j");
+                        cx.run_until_parked();
+                        frame(cx);
+                        assert_ne!(
+                            case.state(&shell, cx).selected,
+                            before,
+                            "{case:?} ({from} -> {to}): j moved the selection"
+                        );
+                    }
+                    Case::Performance => {
+                        cx.simulate_keystrokes("down");
+                        cx.run_until_parked();
+                        frame(cx);
+                        let row = shell.read_with(cx, |s, cx| {
+                            s.performance_view()
+                                .read(cx)
+                                .list()
+                                .read(cx)
+                                .table_selected_row(cx)
+                        });
+                        assert!(
+                            row.is_some(),
+                            "Performance ({from} -> {to}): down moved the table selection"
+                        );
+                    }
+                }
+                press(cx, "cmd-k", "ctrl-k");
+                frame(cx);
+                assert!(
+                    cx.update(|w, cx| w.has_active_dialog(cx)),
+                    "{case:?} ({from} -> {to}): Cmd-K still opens the palette afterwards"
+                );
+                cx.update(|window, _| window.remove_window());
+            }
         }
     }
 }

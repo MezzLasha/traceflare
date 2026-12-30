@@ -944,6 +944,13 @@ impl LogsView {
         self.details_open
     }
 
+    /// The open details pane's focus handle, or the list's when no pane is drawn.
+    pub fn focus_drawn(&self) -> FocusHandle {
+        self.split
+            .pane_focus()
+            .unwrap_or_else(|| self.focus.clone())
+    }
+
     #[cfg(test)]
     pub fn is_expanded(&self, seq: u32) -> bool {
         self.rows.is_expanded(seq)

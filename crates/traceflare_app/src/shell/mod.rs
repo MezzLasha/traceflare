@@ -778,9 +778,11 @@ impl MainWindow {
             self.page_changed = true;
             return;
         }
+        // The dialog itself restores `before.focused` on dismiss, so only a handle distinct from
+        // both the shell and `before.focused` was placed by a palette command.
         let placed_elsewhere = window
             .focused(cx)
-            .is_some_and(|f| f != self.focus && self.focus.contains(&f, window));
+            .is_some_and(|f| f != self.focus && before.focused.as_ref() != Some(&f));
         if !placed_elsewhere {
             // Only return focus to a handle that is still drawn: a resize or update while the
             // palette was open can replace it, and focusing an undrawn handle leaves shortcuts
@@ -788,9 +790,21 @@ impl MainWindow {
             let target = before
                 .focused
                 .filter(|handle| self.focus.contains(handle, window))
-                .unwrap_or_else(|| self.focus.clone());
+                .unwrap_or_else(|| self.fallback_focus(window, cx));
             window.focus(&target, cx);
         }
+    }
+
+    /// A drawn handle for the current page when a saved focus handle is gone.
+    fn fallback_focus(&self, window: &Window, cx: &gpui_kit::App) -> FocusHandle {
+        let tool = match self.current().page {
+            Page::Tool(Tool::Network) => Some(self.network.read(cx).focus_drawn(cx)),
+            Page::Tool(Tool::Logs) => Some(self.logs.read(cx).focus_drawn()),
+            Page::Tool(Tool::Performance) => Some(self.performance.read(cx).focus_drawn(cx)),
+            _ => None,
+        };
+        tool.filter(|handle| self.focus.contains(handle, window))
+            .unwrap_or_else(|| self.focus.clone())
     }
 
     /// Puts focus on the start page's app list whenever Start is the current page, so its keys

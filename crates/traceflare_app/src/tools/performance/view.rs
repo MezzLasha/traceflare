@@ -290,6 +290,18 @@ impl PerformanceView {
         self.tab
     }
 
+    /// The open details pane's focus handle on the Frames tab, or the list's when no pane is
+    /// drawn; on other tabs, the page's own handle.
+    pub fn focus_drawn(&self, cx: &gpui_kit::App) -> FocusHandle {
+        if self.tab == PerfTab::Frames {
+            self.split
+                .pane_focus()
+                .unwrap_or_else(|| self.list.read(cx).focus_handle(cx))
+        } else {
+            self.focus.clone()
+        }
+    }
+
     pub fn range(&self) -> Option<TimeRange> {
         self.range
     }

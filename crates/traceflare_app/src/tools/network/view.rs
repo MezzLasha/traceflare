@@ -234,6 +234,13 @@ impl NetworkView {
         self.table.read(cx).focus_handle(cx)
     }
 
+    /// The open details pane's focus handle, or the list's when no pane is drawn.
+    pub fn focus_drawn(&self, cx: &gpui_kit::App) -> FocusHandle {
+        self.split
+            .pane_focus()
+            .unwrap_or_else(|| self.focus_handle(cx))
+    }
+
     fn focus_table(&self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = self.focus_handle(cx);
         window.focus(&handle, cx);

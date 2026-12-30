@@ -231,7 +231,14 @@ impl DetailsSplit {
                     ),
             ),
             Some((pane, (Layout::Overlay, focus))) => body
-                .child(div().size_full().track_focus(&self.covered).child(list))
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .track_focus(&self.covered)
+                        .child(list),
+                )
                 .child(self.overlay(pane, focus)),
         }
         .into_any_element()
@@ -1640,5 +1647,53 @@ mod tests {
             (DETAILS_MIN..=px(1000.) - NET_LIST_MIN).contains(&width),
             "the stored pane width is {width:?} in a 1000 px window"
         );
+    }
+
+    per_tool! {
+        fn the_covered_list_keeps_its_height_under_the_overlay(case, cx) {
+            let (shell, cx) = case.show(cx, 1280.);
+            resize(cx, case.narrow());
+            let before = bounds_of(cx, case.list()).size.height;
+            case.open_details(&shell, cx);
+            assert!(exists(cx, case.overlay()));
+            let during = bounds_of(cx, case.list()).size.height;
+            assert_eq!(before, during, "{case:?}: covered list keeps its height");
+            if matches!(case, Case::Performance) {
+                return;
+            }
+            let visible_window = |cx: &mut VisualTestContext| {
+                shell.read_with(cx, |s, cx| match case {
+                    Case::Network => {
+                        let v = s.network_view().read(cx);
+                        (
+                            v.selected(),
+                            v.visible_end(cx).saturating_sub(v.visible_rows(cx)),
+                            v.visible_end(cx),
+                        )
+                    }
+                    Case::Logs => {
+                        let v = s.logs_view().read(cx);
+                        (v.selected(), v.rendered().start, v.rendered().end)
+                    }
+                    Case::Performance => unreachable!(),
+                })
+            };
+            for _ in 0..15 {
+                case.select_next(&shell, cx);
+            }
+            let (sel, first, end) = visible_window(cx);
+            let sel = sel.unwrap() as usize;
+            assert!(
+                sel >= first && sel < end,
+                "{case:?}: selected row {sel} stays in view ({first}..{end}) under the overlay"
+            );
+            click(cx, case.close());
+            let (sel, first, end) = visible_window(cx);
+            let sel = sel.unwrap() as usize;
+            assert!(
+                sel >= first && sel < end,
+                "{case:?}: selected row {sel} stays in view ({first}..{end}) after closing"
+            );
+        }
     }
 }
